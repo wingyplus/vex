@@ -4,10 +4,16 @@ defmodule Vex.Translator do
   # list of proof goals.
   #
   # Model:
-  #   * Elixir integers -> SMT `Int` (unbounded, like the BEAM), booleans -> `Bool`.
-  #   * Parameter types come from `is_integer/1` / `is_boolean/1` guards and
-  #     literal patterns. They are assumptions: the function is proved for
-  #     inputs of those types.
+  #   * Elixir integers -> SMT `Int` (unbounded, like the BEAM), booleans ->
+  #     `Bool`, proper lists -> the datatype `(Lst T)` (see `Vex.Sort`).
+  #   * Parameter types come from `@spec`, `is_integer/1` / `is_boolean/1` /
+  #     `is_list/1` guards, and literal and list patterns. They are assumptions:
+  #     the function is proved for inputs of those types.
+  #   * `length/1` is a recursive SMT function per list sort. Z3 cannot prove
+  #     `length(l) >= 0` for all `l` (that needs induction), so that fact is
+  #     asserted for each `length` term the translation creates. Quantified
+  #     axioms would do the same, but they make Z3 answer `unknown` instead of
+  #     giving a counterexample.
   #   * Calls are modular: a callee's `requires` become goals at the call site,
   #     and its `ensures` become assumptions about a fresh result constant.
   #   * Self-calls also get a termination goal on the measure.
@@ -28,19 +34,31 @@ defmodule Vex.Translator do
               path: [],
               mode: :body,
               probe: false,
-              calls: MapSet.new()
+              calls: MapSet.new(),
+              lens: MapSet.new(),
+              len_facts: MapSet.new()
   end
 
   alias State, as: St
+  alias Vex.Sort
 
   @prelude """
+  (declare-datatypes ((Lst 1)) ((par (T) ((lnil) (lcons (lhd T) (ltl (Lst T)))))))
   (define-fun ex_div ((a Int) (b Int)) Int
     (ite (= (>= a 0) (> b 0)) (div (abs a) (abs b)) (- (div (abs a) (abs b)))))
   (define-fun ex_rem ((a Int) (b Int)) Int (- a (* b (ex_div a b))))
   """
 
-  @doc "SMT-LIB definitions of Elixir's truncating `div/2` and `rem/2`."
+  @doc "SMT-LIB list datatype and Elixir's truncating `div/2` and `rem/2`."
   def prelude, do: @prelude
+
+  def len_fn(list_sort), do: "|len #{Sort.smt(list_sort)}|"
+
+  @doc "Recursive definition of `length/1` on one list sort."
+  def len_def(sort) do
+    {len, l} = {len_fn(sort), Sort.smt(sort)}
+    "(define-fun-rec #{len} ((x #{l})) Int (ite (= x (as lnil #{l})) 0 (+ 1 (#{len} (ltl x)))))\n"
+  end
 
   def param_const(name), do: "|p_#{name}|"
 
@@ -71,15 +89,23 @@ defmodule Vex.Translator do
     {reqs, st} = contract_list(spec.requires, env, st, [])
 
     sort =
-      try do
-        {{{_, sort}, _covered}, _} = clauses(spec, %{st | probe: true, path: reqs})
-        sort
-      catch
-        :vex_sort_unknown -> unsupported(spec.line, "cannot infer the result type of #{fa(spec)}")
+      case spec_result(spec) do
+        nil ->
+          try do
+            {{{_, sort}, _covered}, _} = clauses(spec, %{st | probe: true, path: reqs})
+            Sort.ground(sort)
+          catch
+            :vex_sort_unknown ->
+              unsupported(spec.line, "cannot infer the result type of #{fa(spec)}; add a @spec")
+          end
+
+        sort ->
+          sort
       end
 
     st = %{st | self_result: sort, path: reqs}
-    {{{result, ^sort}, covered}, st} = clauses(spec, st)
+    {{{result, body_sort}, covered}, st} = clauses(spec, st)
+    result = cast!(result, body_sort, sort, spec.line, "the result of #{fa(spec)}")
 
     ens_path = reqs ++ [covered]
     env_r = Map.put(env, :result, {result, sort})
@@ -111,6 +137,8 @@ defmodule Vex.Translator do
       params: params,
       result_sort: sort,
       decls: Enum.reverse(st.decls),
+      lens: st.lens,
+      len_facts: st.len_facts,
       goals: goals,
       calls: MapSet.delete(st.calls, st.key)
     }
@@ -164,12 +192,23 @@ defmodule Vex.Translator do
       [] ->
         throw(:vex_sort_unknown)
 
-      [{_, {last, sort}} | rest] = known ->
-        if known |> Enum.map(fn {_, {_, s}} -> s end) |> Enum.uniq() |> length() > 1 do
-          unsupported(line, "branches return values of different types")
-        end
+      known ->
+        sort =
+          Enum.reduce(known, :any, fn {_, {_, s}}, acc ->
+            case Sort.unify(acc, s) do
+              {:ok, u} -> u
+              :error -> unsupported(line, "branches return values of different types")
+            end
+          end)
 
-        term = Enum.reduce(rest, last, fn {c, {t, _}}, acc -> "(ite #{c} #{t} #{acc})" end)
+        # `results` is in reverse order: the last arm (the final else) comes first.
+        [{_, {last, last_sort}} | rest] = known
+
+        term =
+          Enum.reduce(rest, Sort.cast(last, last_sort, sort), fn {c, {t, s}}, acc ->
+            "(ite #{c} #{Sort.cast(t, s, sort)} #{acc})"
+          end)
+
         {{term, sort}, st}
     end
   end
@@ -221,6 +260,25 @@ defmodule Vex.Translator do
     end
   end
 
+  defp pattern(list, {t, s}, env, bound, line) when is_list(list) do
+    case Sort.unify(s, {:list, :any}) do
+      :error ->
+        {["false"], env, bound}
+
+      {:ok, {:list, e} = ls} ->
+        case list do
+          [] ->
+            {[is_nil(t, ls)], env, bound}
+
+          _ ->
+            {h, rest} = uncons(list)
+            {c1, env, bound} = pattern(h, {"(lhd #{t})", e}, env, bound, line)
+            {c2, env, bound} = pattern(rest, {"(ltl #{t})", ls}, env, bound, line)
+            {[neg(is_nil(t, ls)) | c1 ++ c2], env, bound}
+        end
+    end
+  end
+
   defp pattern({:=, _, [a, b]}, val, env, bound, line) do
     {c1, env, bound} = pattern(a, val, env, bound, line)
     {c2, env, bound} = pattern(b, val, env, bound, line)
@@ -234,6 +292,50 @@ defmodule Vex.Translator do
 
   defp expr(n, _env, st) when is_integer(n), do: {{int_lit(n), :int}, st}
   defp expr(b, _env, st) when is_boolean(b), do: {{Atom.to_string(b), :bool}, st}
+
+  defp expr([], _env, st), do: {{"(as lnil #{Sort.smt({:list, :any})})", {:list, :any}}, st}
+
+  defp expr(list, env, st) when is_list(list) do
+    {h, rest} = uncons(list)
+    {{th, sh}, st} = expr(h, env, st)
+    {{tt, stl}, st} = expr(rest, env, st)
+
+    case Sort.unify(stl, {:list, sh}) do
+      {:ok, {:list, e} = ls} ->
+        {{"(lcons #{Sort.cast(th, sh, e)} #{Sort.cast(tt, stl, ls)})", ls}, st}
+
+      :error ->
+        unsupported(line_of(h) || st.spec.line, "improper or mixed-type list `#{src(list)}`")
+    end
+  end
+
+  defp expr({op, meta, [l]} = ast, env, st) when op in [:hd, :tl] do
+    {{t, {:list, e} = s}, st} = list!(l, env, st)
+
+    st =
+      goal(
+        st,
+        neg(is_nil(t, s)),
+        "#{op}/1 gets a non-empty list in `#{src(ast)}`",
+        meta[:line]
+      )
+
+    if op == :hd, do: {{"(lhd #{t})", e}, st}, else: {{"(ltl #{t})", s}, st}
+  end
+
+  defp expr({:length, _, [l]}, env, st) do
+    {{t, s}, st} = list!(l, env, st)
+    g = Sort.ground(s)
+    term = "(#{len_fn(g)} #{Sort.cast(t, s, g)})"
+
+    st = %{
+      st
+      | lens: MapSet.put(st.lens, g),
+        len_facts: MapSet.put(st.len_facts, "(>= #{term} 0)")
+    }
+
+    {{term, :int}, st}
+  end
 
   defp expr({:__vex_unsupported_body__, keys}, _env, st),
     do:
@@ -269,14 +371,18 @@ defmodule Vex.Translator do
     {{ta, sa}, st} = expr(a, env, st)
     {{tb, sb}, st} = expr(b, env, st)
 
-    if sa != sb,
-      do:
-        unsupported(
-          meta[:line],
-          "comparing values of different types in `#{src({op, meta, [a, b]})}`"
-        )
+    t =
+      case Sort.unify(sa, sb) do
+        {:ok, s} ->
+          "(= #{Sort.cast(ta, sa, s)} #{Sort.cast(tb, sb, s)})"
 
-    t = "(= #{ta} #{tb})"
+        :error ->
+          unsupported(
+            meta[:line],
+            "comparing values of different types in `#{src({op, meta, [a, b]})}`"
+          )
+      end
+
     {{if(op in [:!=, :!==], do: "(not #{t})", else: t), :bool}, st}
   end
 
@@ -322,10 +428,17 @@ defmodule Vex.Translator do
     {{"(ite (#{cmp} #{ta} #{tb}) #{ta} #{tb})", :int}, st}
   end
 
-  defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean] do
+  defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean, :is_list] do
     {{_, sort}, st} = expr(a, env, st)
-    want = if op == :is_boolean, do: :bool, else: :int
-    {{to_string(sort == want), :bool}, st}
+
+    result =
+      case op do
+        :is_boolean -> sort == :bool
+        :is_list -> match?({:list, _}, sort)
+        _ -> sort == :int
+      end
+
+    {{to_string(result), :bool}, st}
   end
 
   defp expr({:if, meta, [c, opts]}, env, st) when is_list(opts) do
@@ -463,10 +576,10 @@ defmodule Vex.Translator do
 
     {vals, st} = Enum.map_reduce(args, st, &expr(&1, env, &2))
 
-    Enum.zip(vals, param_sorts)
-    |> Enum.each(fn {{_, s}, {p, ps}} ->
-      if s != ps, do: unsupported(line, "argument `#{p}` of #{name} has the wrong type")
-    end)
+    vals =
+      Enum.zip_with(vals, param_sorts, fn {t, s}, {p, ps} ->
+        {cast!(t, s, ps, line, "argument `#{p}` of #{name}"), ps}
+      end)
 
     cenv = Map.new(Enum.zip(param_sorts, vals), fn {{n, _}, v} -> {n, v} end)
     st = if key == st.key, do: termination(st, cenv, line), else: st
@@ -496,12 +609,18 @@ defmodule Vex.Translator do
   defp termination(st, cenv, line) do
     measure =
       st.spec.decreases ||
-        case Enum.find(st.params, fn {_, s} -> s == :int end) do
-          {n, _} ->
+        case Enum.find(st.params, fn {_, s} -> s == :int or match?({:list, _}, s) end) do
+          {n, :int} ->
             {n, [], nil}
 
+          {n, _list} ->
+            {:length, [], [{n, [], nil}]}
+
           nil ->
-            unsupported(line, "recursive call needs an integer parameter or a `decreases` clause")
+            unsupported(
+              line,
+              "recursive call needs an integer or list parameter, or a `decreases` clause"
+            )
         end
 
     penv = Map.new(st.params, fn {n, s} -> {n, {param_const(n), s}} end)
@@ -558,30 +677,65 @@ defmodule Vex.Translator do
     spec.params
     |> Enum.with_index()
     |> Enum.map(fn {name, i} ->
+      from_spec =
+        case spec_param(spec, i) do
+          nil -> []
+          s -> [s]
+        end
+
       sorts =
         for cl <- spec.clauses,
             s <- pattern_sorts(Enum.at(cl.args, i), cl.guards, cl.line),
             uniq: true,
             do: s
 
-      case sorts do
-        [s] ->
-          {name, s}
-
+      case sorts ++ from_spec do
         [] ->
           unsupported(
             spec.line,
             "cannot infer the type of parameter `#{name}` of #{fa(spec)}; " <>
-              "add an is_integer/1 or is_boolean/1 guard"
+              "add a @spec or an is_integer/1, is_boolean/1 or is_list/1 guard"
           )
 
-        _ ->
-          unsupported(
-            spec.line,
-            "parameter `#{name}` of #{fa(spec)} is used with different types"
-          )
+        sorts ->
+          Enum.reduce(sorts, :any, fn s, acc ->
+            case Sort.unify(acc, s) do
+              {:ok, u} ->
+                u
+
+              :error ->
+                unsupported(
+                  spec.line,
+                  "parameter `#{name}` of #{fa(spec)} is used with different types"
+                )
+            end
+          end)
+          |> then(fn sort ->
+            if Sort.ground(sort) != sort do
+              unsupported(
+                spec.line,
+                "cannot infer the element type of parameter `#{name}` of #{fa(spec)}; add a @spec"
+              )
+            end
+
+            {name, sort}
+          end)
       end
     end)
+  end
+
+  defp pattern_sorts([], _g, _l), do: [{:list, :any}]
+
+  defp pattern_sorts(list, g, l) when is_list(list) do
+    {h, rest} = uncons(list)
+
+    elem =
+      case pattern_sorts(h, g, l) do
+        [s | _] -> s
+        [] -> :any
+      end
+
+    [{:list, elem} | pattern_sorts(rest, g, l)]
   end
 
   defp pattern_sorts(n, _g, _l) when is_integer(n), do: [:int]
@@ -597,6 +751,7 @@ defmodule Vex.Translator do
       Macro.prewalk(guards, [], fn
         {:is_integer, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:int | acc]}
         {:is_boolean, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:bool | acc]}
+        {:is_list, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [{:list, :any} | acc]}
         n, acc -> {n, acc}
       end)
 
@@ -638,18 +793,57 @@ defmodule Vex.Translator do
     {res, %{st | path: path}}
   end
 
-  defp int!(e, env, st), do: typed!(e, env, st, :int, "an integer")
-  defp bool!(e, env, st), do: typed!(e, env, st, :bool, "a boolean")
+  defp int!(e, env, st), do: typed!(e, env, st, :int)
+  defp bool!(e, env, st), do: typed!(e, env, st, :bool)
+  defp list!(e, env, st), do: typed!(e, env, st, {:list, :any})
 
-  defp typed!(e, env, st, sort, what) do
-    case expr(e, env, st) do
-      {{_, ^sort}, _} = ok -> ok
-      _ -> unsupported(line_of(e) || st.spec.line, "expected `#{src(e)}` to be #{what}")
+  defp typed!(e, env, st, want) do
+    {{t, s}, st} = expr(e, env, st)
+
+    case Sort.unify(s, want) do
+      {:ok, u} ->
+        {{Sort.cast(t, s, u), u}, st}
+
+      :error ->
+        unsupported(
+          line_of(e) || st.spec.line,
+          "expected `#{src(e)}` to be #{Sort.show(want)}, got #{Sort.show(s)}"
+        )
     end
   end
 
-  defp eq({t1, s}, {t2, s}), do: "(= #{t1} #{t2})"
-  defp eq(_, _), do: "false"
+  defp cast!(t, from, to, line, what) do
+    case Sort.unify(from, to) do
+      {:ok, ^to} ->
+        Sort.cast(t, from, to)
+
+      _ ->
+        unsupported(line, "#{what} is #{Sort.show(from)}, expected #{Sort.show(to)}")
+    end
+  end
+
+  defp eq({t1, s1}, {t2, s2}) do
+    case Sort.unify(s1, s2) do
+      {:ok, s} -> "(= #{Sort.cast(t1, s1, s)} #{Sort.cast(t2, s2, s)})"
+      :error -> "false"
+    end
+  end
+
+  # `((_ is lnil) t)` is ambiguous to Z3 once two instances of the parametric
+  # `Lst` appear in a query, so compare against a sort-annotated nil instead.
+  defp is_nil(t, list_sort), do: "(= #{t} (as lnil #{Sort.smt(list_sort)}))"
+
+  # Splits a non-empty list AST (`[a, b]`, `[a | t]`) into head and tail AST.
+  defp uncons([{:|, _, [h, t]}]), do: {h, t}
+  defp uncons([h | rest]), do: {h, rest}
+
+  defp spec_param(%{types: %{params: ps}}, i), do: ps |> Enum.at(i) |> Sort.from_type()
+  defp spec_param(_, _), do: nil
+
+  defp spec_result(%{types: %{result: r}}),
+    do: with(s when s != nil <- Sort.from_type(r), do: Sort.ground(s))
+
+  defp spec_result(_), do: nil
 
   defp int_lit(n) when n >= 0, do: Integer.to_string(n)
   defp int_lit(n), do: "(- #{-n})"

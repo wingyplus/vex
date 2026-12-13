@@ -6,12 +6,12 @@ defmodule Vex.Solver do
   @moduledoc false
   # Builds SMT-LIB scripts for single goals and runs them through Z3.
 
-  alias Vex.Translator
+  alias Vex.{Sort, Translator}
 
   @default_timeout 10_000
 
   def script(tr, goal) do
-    decls = Enum.map_join(tr.decls, "\n", fn {c, s} -> "(declare-const #{c} #{sort(s)})" end)
+    decls = Enum.map_join(tr.decls, "\n", fn {c, s} -> "(declare-const #{c} #{Sort.smt(s)})" end)
     assumptions = Enum.map_join(goal.assumptions, "\n", &"(assert #{&1})")
     path = Enum.map_join(goal.path, "\n", &"(assert #{&1})")
 
@@ -33,15 +33,22 @@ defmodule Vex.Solver do
           "(assert #{goal.cond})\n(check-sat)\n"
       end
 
-    """
+    lens = Enum.map_join(tr.lens, "", &Translator.len_def/1)
+    len_facts = Enum.map_join(tr.len_facts, "\n", &"(assert #{&1})")
+
+    # Any list element type still unknown at this point is unconstrained, so
+    # grounding it to Int does not change the meaning of the query.
+    Sort.ground_term("""
     ; #{String.replace(goal.desc, "\n", " ")}
     (set-option :produce-models true)
     #{Translator.prelude()}
+    #{lens}
     #{decls}
+    #{len_facts}
     #{assumptions}
     #{path}
     #{query}\
-    """
+    """)
   end
 
   @doc """
@@ -75,15 +82,46 @@ defmodule Vex.Solver do
         message: "z3 not found: install it, put it on PATH, set Z3_EXE, or pass --solver"
   end
 
+  # Parses `((|p_x| 3) (|p_xs| (lcons 1 lnil)))` into [{"x", "3"}, {"xs", "[1]"}].
   defp parse_values(out) do
-    ~r/\(\|p_([^|]+)\|\s+(\(-\s*\d+\)|-?\d+|true|false)\)/
-    |> Regex.scan(out)
-    |> Enum.map(fn [_, name, value] ->
-      value = Regex.replace(~r/^\(-\s*(\d+)\)$/, value, "-\\1")
-      {name, value}
-    end)
+    tokens = ~r/\(|\)|\|[^|]*\||[^\s()|]+/ |> Regex.scan(out) |> List.flatten()
+
+    case tokens do
+      ["(" | _] ->
+        {pairs, _} = parse(tokens)
+
+        for [<<"|p_", name::binary>>, value] <- pairs,
+            do: {String.trim_trailing(name, "|"), inspect(value(value), charlists: :as_lists)}
+
+      _ ->
+        []
+    end
   end
 
-  defp sort(:int), do: "Int"
-  defp sort(:bool), do: "Bool"
+  defp parse(["(" | rest]), do: parse_list(rest, [])
+  defp parse([atom | rest]), do: {atom, rest}
+
+  defp parse_list([")" | rest], acc), do: {Enum.reverse(acc), rest}
+  defp parse_list([], acc), do: {Enum.reverse(acc), []}
+
+  defp parse_list(tokens, acc) do
+    {x, rest} = parse(tokens)
+    parse_list(rest, [x | acc])
+  end
+
+  defp value("true"), do: true
+  defp value("false"), do: false
+  defp value("lnil"), do: []
+  defp value(["as", "lnil", _]), do: []
+  defp value(["-", n]), do: -value(n)
+  defp value(["lcons", h, t]), do: [value(h) | value(t)]
+
+  defp value(atom) when is_binary(atom) do
+    case Integer.parse(atom) do
+      {n, ""} -> n
+      _ -> atom
+    end
+  end
+
+  defp value(other), do: other
 end

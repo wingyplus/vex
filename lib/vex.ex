@@ -64,7 +64,8 @@ defmodule Vex do
   @doc """
   Declares the termination measure of a directly recursive function: an integer
   expression over the parameters. Every recursive call must strictly decrease
-  it, and it must stay non-negative. Defaults to the first integer parameter.
+  it, and it must stay non-negative. Defaults to the first integer parameter,
+  or `length(xs)` when the first such parameter is a list `xs`.
   """
   defmacro decreases(expr), do: push(:decreases, expr)
 

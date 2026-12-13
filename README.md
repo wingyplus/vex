@@ -36,16 +36,34 @@ Contracts are checked in two ways:
 
 Put these before a function's first clause:
 
-| Macro            | Meaning                                                                            |
-| ---------------- | ---------------------------------------------------------------------------------- |
-| `requires expr`  | Precondition, over parameter names                                                 |
-| `ensures expr`   | Postcondition; `result` is the return value                                        |
-| `decreases expr` | Termination measure for direct recursion (defaults to the first integer parameter) |
+| Macro            | Meaning                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------ |
+| `requires expr`  | Precondition, over parameter names                                                         |
+| `ensures expr`   | Postcondition; `result` is the return value                                                |
+| `decreases expr` | Termination measure for direct recursion (defaults to the first integer or list parameter) |
+
+### Lists
+
+```elixir
+ensures length(result) == length(xs)
+@spec double(xs :: [integer()]) :: [integer()]
+def double([]), do: []
+def double([h | t]), do: [2 * h | double(t)]
+
+requires xs != []
+@spec first(xs :: [integer()]) :: integer()
+def first(xs), do: hd(xs)
+```
+
+Named `@spec` arguments (`xs :: [integer()]`) give contracts a parameter
+name when every clause uses a pattern. A failed goal on a list gives the
+counterexample as an Elixir list, e.g. `xs = [3, 7]`.
 
 ### Termination with `decreases`
 
 Each directly recursive call must make the measure smaller while keeping it
-`>= 0`. By default the measure is the first integer parameter, which doesn't
+`>= 0`. By default the measure is the first integer parameter, or
+`length(xs)` if the first such parameter is a list `xs`. The default doesn't
 work for `gcd`, because `gcd(4, 6)` calls `gcd(6, 4)`:
 
 ```elixir
@@ -91,19 +109,25 @@ its result.
 
 ## Supported subset (MVP)
 
-- Types: integers (unbounded, exactly as on the BEAM) and booleans. A
-  parameter's type comes from its `is_integer/1` / `is_boolean/1` guards or
-  literal patterns. **The proof assumes inputs have those types.**
+- Types: integers (unbounded, exactly as on the BEAM), booleans, and proper
+  lists of these (nested lists too). A parameter's type comes from a
+  `@spec`, from `is_integer/1` / `is_boolean/1` / `is_list/1` guards, or from
+  literal and list patterns. A list parameter needs a known element type,
+  usually from `@spec`, or it is skipped. **The proof assumes inputs
+  have these types.**
 - Expressions: `+ - *`, `div`, `rem` (truncating, BEAM semantics), `abs`, `max`, `min`,
-  comparisons, `and/or/not/&&/||/!`, `is_integer/is_boolean/is_number`.
+  comparisons, `and/or/not/&&/||/!`, `is_integer/is_boolean/is_number/is_list`.
+- Lists: `[]`, `[a, b]`, `[h | t]`, `length/1`, `hd/1`, `tl/1` (both must get
+  a non-empty list), and `==` between lists.
 - Control: multi-clause functions with guards, `if`/`unless` (with `else`),
-  `cond`, `case` (literal/variable/pin patterns, guards), `x = expr` bindings,
-  `|>`.
+  `cond`, `case` (literal, variable, pin and list patterns, guards),
+  `x = expr` bindings, `|>`.
 - Calls: local calls to other verifiable functions in the same module, and
   direct recursion.
 
 Everything else is **skipped**, with the reason reported. That includes remote
-calls, floats, lists/maps/tuples/structs, anonymous functions, mutual
+calls (including `Enum`), floats, `++`, `in`, maps/tuples/structs,
+improper or mixed-type lists, anonymous functions, mutual
 recursion, `try`/`rescue`, processes, and calls to skipped functions. Skipped
 does not mean failed, but by default `mix vex.verify` exits with 3 when
 anything is skipped.

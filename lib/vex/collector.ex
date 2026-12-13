@@ -87,13 +87,15 @@ defmodule Vex.Collector do
 
     defs = Enum.reverse(Module.get_attribute(mod, :vex_defs))
     contracts = Module.get_attribute(mod, :vex_contracts)
+    types = typespecs(mod)
 
     specs =
       defs
       |> Enum.map(& &1.key)
       |> Enum.uniq()
       |> Enum.map(fn key ->
-        build_spec(env, key, Enum.filter(defs, &(&1.key == key)), Map.get(contracts, key))
+        entries = Enum.filter(defs, &(&1.key == key))
+        build_spec(env, key, entries, Map.get(contracts, key), Map.get(types, key))
       end)
 
     wrappers =
@@ -109,11 +111,43 @@ defmodule Vex.Collector do
     end
   end
 
-  defp build_spec(env, {name, arity} = key, entries, contract) do
+  # `@spec name(args) :: result` with exactly one spec per function.
+  defp typespecs(mod) do
+    for {:spec, {:"::", _, [{name, _, args}, result]}, _} <-
+          Module.get_attribute(mod, :spec) || [],
+        is_atom(name) and is_list(args) do
+      {{name, length(args)}, %{params: args, result: result}}
+    end
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Map.new(fn
+      {key, [types]} -> {key, types}
+      {key, _overloaded} -> {key, nil}
+    end)
+  end
+
+  defp build_spec(env, {name, arity} = key, entries, contract, types) do
     clauses = for e <- entries, not e.head?, do: Map.take(e, [:args, :guards, :body, :line])
-    # Bodyless heads come first in name resolution so they can name parameters.
+    # Bodyless heads come first in name resolution, then clause variables,
+    # then named @spec arguments (`@spec f(xs :: [integer()])`) for positions
+    # where every clause uses a pattern.
     {heads, rest} = Enum.split_with(entries, & &1.head?)
-    params = param_names(heads ++ rest, arity)
+
+    spec_args =
+      if types do
+        # Only `name :: type` names a parameter: a paren-less `integer` would
+        # otherwise look like a variable called `integer`.
+        names =
+          Enum.map(types.params, fn
+            {:"::", _, [name, _type]} -> name
+            _unnamed -> nil
+          end)
+
+        [%{args: names}]
+      else
+        []
+      end
+
+    params = param_names(heads ++ rest ++ spec_args, arity)
     contract = contract || %{requires: [], ensures: [], decreases: nil}
     contract? = contract.requires != [] or contract.ensures != []
 
@@ -143,7 +177,8 @@ defmodule Vex.Collector do
       requires: contract.requires,
       ensures: contract.ensures,
       decreases: contract.decreases,
-      contract?: contract?
+      contract?: contract?,
+      types: types
     }
   end
 
@@ -151,19 +186,21 @@ defmodule Vex.Collector do
     Enum.reduce(0..(arity - 1)//1, [], fn i, acc ->
       name =
         Enum.find_value(entries, fn e ->
-          case strip_default(Enum.at(e.args, i)) do
-            {v, _, ctx} when is_atom(v) and is_atom(ctx) ->
-              s = Atom.to_string(v)
-              if not String.starts_with?(s, "_") and v not in acc, do: v
-
-            _ ->
-              nil
-          end
+          e.args |> Enum.at(i) |> strip_default() |> arg_name(acc)
         end)
 
       acc ++ [name || :"arg#{i + 1}"]
     end)
   end
+
+  defp arg_name({v, _, ctx}, taken) when is_atom(v) and is_atom(ctx) do
+    if not String.starts_with?(Atom.to_string(v), "_") and v not in taken, do: v
+  end
+
+  # `[h | t] = xs` or `xs = [h | t]` in a clause head.
+  defp arg_name({:=, _, [a, b]}, taken), do: arg_name(a, taken) || arg_name(b, taken)
+
+  defp arg_name(_, _), do: nil
 
   defp strip_default({:\\, _, [arg, _]}), do: arg
   defp strip_default(arg), do: arg

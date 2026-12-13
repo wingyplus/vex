@@ -40,6 +40,33 @@ defmodule Vex.Examples do
   def gcd(a, 0) when is_integer(a), do: a
   def gcd(a, b) when is_integer(a) and is_integer(b), do: gcd(b, rem(a, b))
 
+  # -- lists -------------------------------------------------------------------
+  # Element types come from @spec; named @spec arguments name the parameters.
+  # Recursion on a list terminates by `length/1` of the first list parameter.
+
+  @spec sum([integer()]) :: integer()
+  def sum([]), do: 0
+  def sum([h | t]), do: h + sum(t)
+
+  requires xs != []
+  @spec first(xs :: [integer()]) :: integer()
+  def first(xs), do: hd(xs)
+
+  ensures length(result) == length(xs)
+  @spec double(xs :: [integer()]) :: [integer()]
+  def double([]), do: []
+  def double([h | t]), do: [2 * h | double(t)]
+
+  ensures result >= 0 and result <= length(xs)
+  @spec count_positive(xs :: [integer()]) :: non_neg_integer()
+  def count_positive([]), do: 0
+  def count_positive([h | t]), do: if(h > 0, do: 1, else: 0) + count_positive(t)
+
+  ensures length(result) == length(xs) + length(acc)
+  @spec reverse(xs :: [integer()], acc :: [integer()]) :: [integer()]
+  def reverse([], acc), do: acc
+  def reverse([h | t], acc), do: reverse(t, [h | acc])
+
   # Uses `fact/1`'s contract without looking at its body.
   requires n >= 0
   ensures result >= 2

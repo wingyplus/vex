@@ -27,6 +27,25 @@ defmodule VexTest.Bad do
   requires n > 0 and n < 0
   def impossible(n) when is_integer(n), do: n
 
+  # hd/1 of a possibly empty list.
+  @spec head(xs :: [integer()]) :: integer()
+  def head(xs), do: hd(xs)
+
+  # Wrong length claim: the counterexample is a list.
+  ensures result == length(xs)
+  @spec bad_len(xs :: [integer()]) :: integer()
+  def bad_len([]), do: 0
+  def bad_len([_ | t]), do: bad_len(t)
+
+  # [] matches no clause.
+  @spec only_cons([integer()]) :: integer()
+  def only_cons([h | _]), do: h
+
+  # The list grows on every call.
+  @spec grow([integer()]) :: integer()
+  def grow([]), do: 0
+  def grow(xs), do: grow([1 | xs])
+
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
   ensures result * b <= a
@@ -57,12 +76,68 @@ defmodule VexTest.Good do
   end
 end
 
+defmodule VexTest.Lists do
+  use Vex
+
+  # Nested lists: length/1 on the inner list.
+  requires rows != []
+  ensures result == length(hd(rows))
+  @spec first_width(rows :: [[integer()]]) :: non_neg_integer()
+  def first_width(rows), do: length(hd(rows))
+
+  # Boolean lists.
+  ensures result == (xs != [])
+  @spec any_true(xs :: [boolean()]) :: boolean()
+  def any_true([]), do: false
+  def any_true([_ | _]), do: true
+
+  # tl/1, and the default termination measure on it.
+  ensures result >= 0
+  @spec count(xs :: [integer()]) :: integer()
+  def count(xs), do: if(xs == [], do: 0, else: 1 + count(tl(xs)))
+
+  # case with [] and fixed-length patterns.
+  ensures result >= 0 and result <= 2
+  @spec small(xs :: [integer()]) :: integer()
+  def small(xs) do
+    case xs do
+      [] -> 0
+      [_] -> 1
+      [_, _] -> 2
+      [_, _ | _] -> 2
+    end
+  end
+
+  @spec total([integer()]) :: integer()
+  def total([]), do: 0
+  def total([h | t]), do: h + total(t)
+
+  # Passes list literals to another function.
+  @spec twice(a :: integer()) :: integer()
+  def twice(a), do: total([a, a]) + total([])
+
+  # A @spec name must not shadow the clause variable the contract uses.
+  requires n > 0
+  @spec positive(count :: integer()) :: integer()
+  def positive(n), do: n
+end
+
 defmodule VexTest.Skips do
   use Vex
 
   def untyped(x), do: x
   def stringy(n) when is_integer(n), do: Integer.to_string(n)
   def uses_skipped(n) when is_integer(n), do: untyped(n)
+  def mixed(n) when is_integer(n), do: [n, true]
+
+  # The element type is unknown: bump([true]) would raise.
+  def bump(xs) when is_list(xs) do
+    case xs do
+      [] -> 0
+      [h | _] -> h + 1
+    end
+  end
+
   def ping(n) when is_integer(n), do: pong(n)
   def pong(n) when is_integer(n), do: ping(n)
 end
@@ -86,6 +161,14 @@ defmodule VexTest do
       results = Vex.verify(Vex.Examples)
       assert Enum.all?(results, &(&1.status == :proved)), Vex.Report.format(results)
       assert Vex.Report.exit_code(results) == 0
+    end
+
+    test "proves list functions" do
+      results = Vex.verify(VexTest.Lists)
+      assert Enum.all?(results, &(&1.status == :proved)), Vex.Report.format(results)
+      assert VexTest.Lists.small([1, 2, 3]) == 2
+      assert VexTest.Lists.twice(3) == 6
+      assert_raise Vex.ContractError, fn -> VexTest.Lists.positive(0) end
     end
 
     test "proves measures, booleans, pipes and bindings" do
@@ -145,6 +228,24 @@ defmodule VexTest do
       assert div(cex["a"], cex["b"]) * cex["b"] > cex["a"]
     end
 
+    test "hd/1 on an empty list", %{bad: bad} do
+      goal = failed_goal(result(bad, :head, 1))
+      assert goal.desc =~ "hd/1 gets a non-empty list"
+      assert goal.counterexample == [{"xs", "[]"}]
+    end
+
+    test "list counterexamples are rendered as Elixir lists", %{bad: bad} do
+      [{"xs", xs}] = failed_goal(result(bad, :bad_len, 1)).counterexample
+      assert String.starts_with?(xs, "[")
+      {list, []} = Code.eval_string(xs)
+      assert is_list(list) and list != []
+    end
+
+    test "list clause coverage and termination", %{bad: bad} do
+      assert failed_goal(result(bad, :only_cons, 1)).counterexample == [{"arg1", "[]"}]
+      assert failed_goal(result(bad, :grow, 1)).desc =~ "termination: `length(xs)`"
+    end
+
     test "exit code is 1 on failure", %{bad: bad} do
       assert Vex.Report.exit_code(bad) == 1
     end
@@ -156,6 +257,8 @@ defmodule VexTest do
       assert result(results, :stringy, 1).reason =~ "remote calls"
       assert result(results, :uses_skipped, 1).reason =~ "calls untyped/1"
       assert result(results, :ping, 1).reason =~ "mutual recursion"
+      assert result(results, :mixed, 1).reason =~ "mixed-type list"
+      assert result(results, :bump, 1).reason =~ "cannot infer the element type of parameter `xs`"
       assert Vex.Report.exit_code(results) == 3
     end
   end
@@ -169,6 +272,9 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.fact(5) == 120
     assert Vex.Examples.clamp(15, 0, 10) == 10
     assert Vex.Examples.gcd(12, 18) == 6
+    assert Vex.Examples.sum([1, 2, 3]) == 6
+    assert Vex.Examples.reverse([1, 2, 3], []) == [3, 2, 1]
+    assert_raise Vex.ContractError, fn -> Vex.Examples.first([]) end
   end
 
   test "precondition violations raise" do
