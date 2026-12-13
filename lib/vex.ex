@@ -71,7 +71,10 @@ defmodule Vex do
 
   Calls are **modular**: a caller relies only on the callee's contract, never
   on its body. A callee with no contract therefore tells the caller nothing
-  about its result.
+  about its result. This works across modules that use Vex. Modules verified
+  in one run share their results; a callee module outside the run is only
+  read for its contracts, and the report notes that the caller "assumes the
+  unproved contracts" of those callees.
 
   ## Types
 
@@ -200,13 +203,15 @@ defmodule Vex do
     * Control: multi-clause functions with guards, `if`/`unless` (with
       `else`), `cond`, `case` (literal, variable, pin, list, range and struct patterns,
       guards), `x = expr` bindings, `|>`.
-    * Calls: local calls to other verifiable functions in the same module, and
-      direct recursion.
+    * Calls: to verifiable functions in the same module, to public
+      functions of other modules that use Vex (`Other.f(x)`, through aliases
+      too), and direct recursion.
 
   Everything else is **skipped**, with the reason reported. That includes
-  remote calls (such as `Enum`; `Range.size/1` is the exception), floats,
+  calls to modules that don't use Vex (such as `Enum`; `Range.size/1` is
+  the exception), floats,
   maps, tuples, improper or mixed-type lists, anonymous
-  functions, mutual recursion, `try`/`rescue`, processes, and calls to skipped
+  functions, mutual recursion (also across modules), `try`/`rescue`, processes, and calls to skipped
   functions. Skipped does not mean failed, but by default `mix vex.verify`
   exits with 3 when anything is skipped.
 
@@ -284,8 +289,8 @@ defmodule Vex do
     * `:emit_smt` - directory to write each SMT-LIB query into.
   """
   def verify(modules, opts \\ [])
-  def verify(modules, opts) when is_list(modules), do: Enum.flat_map(modules, &verify(&1, opts))
-  def verify(module, opts) when is_atom(module), do: Vex.Verifier.verify(module, opts)
+  def verify(modules, opts) when is_list(modules), do: Vex.Verifier.verify(modules, opts)
+  def verify(module, opts) when is_atom(module), do: verify([module], opts)
 end
 
 defmodule Vex.ContractError do

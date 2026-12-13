@@ -15,14 +15,15 @@ defmodule Vex.Verifier do
 
   alias Vex.{Result, Solver, Translator}
 
-  def verify(module, opts) do
-    unless Code.ensure_loaded?(module) and function_exported?(module, :__vex__, 0) do
-      raise ArgumentError, "#{inspect(module)} does not `use Vex`"
-    end
-
-    specs = module.__vex__()
-    by_key = Map.new(specs, &{&1.key, &1})
-    {order, cyclic} = order(specs, by_key)
+  @doc """
+  Verifies `modules` together, so calls between them use each other's
+  contracts. Vex modules they call but that are not listed are translated for
+  their signatures only, and their contracts count as unproved.
+  """
+  def verify(modules, opts) do
+    Enum.each(modules, &ensure_vex!/1)
+    by_key = collect(modules)
+    {order, cyclic} = order(by_key)
 
     {results, _sigs} =
       Enum.reduce(order, {%{}, %{}}, fn key, {results, sigs} ->
@@ -37,10 +38,10 @@ defmodule Vex.Verifier do
               skip(spec, "mutual recursion is not supported", spec.line)
 
             skipped_callee ->
-              skip(spec, "calls #{fmt(skipped_callee)}, which is skipped", spec.line)
+              skip(spec, "calls #{fmt(skipped_callee, spec)}, which is skipped", spec.line)
 
             true ->
-              run(spec, sigs, results, opts)
+              run(spec, sigs, results, Keyword.put(opts, :solve, spec.module in modules))
           end
 
         sigs =
@@ -52,13 +53,53 @@ defmodule Vex.Verifier do
         {Map.put(results, key, elem(result, 0)), sigs}
       end)
 
-    Enum.map(specs, &results[&1.key])
+    for mod <- modules, spec <- mod.__vex__(), do: results[gkey(spec)]
+  end
+
+  defp ensure_vex!(module) do
+    unless vex_module?(module) do
+      raise ArgumentError, "#{inspect(module)} does not `use Vex`"
+    end
+  end
+
+  defp vex_module?(module),
+    do: Code.ensure_loaded?(module) and function_exported?(module, :__vex__, 0)
+
+  defp gkey(spec), do: {spec.module, spec.name, spec.arity}
+
+  # Specs of the requested modules and of every Vex module they call, keyed by
+  # {module, name, arity}.
+  defp collect(modules, seen \\ MapSet.new(), acc \\ %{})
+  defp collect([], _seen, acc), do: acc
+
+  defp collect([mod | rest], seen, acc) do
+    if mod in seen do
+      collect(rest, seen, acc)
+    else
+      specs = mod.__vex__()
+      acc = Enum.reduce(specs, acc, &Map.put(&2, gkey(&1), &1))
+
+      called =
+        for spec <- specs,
+            {m, _, _} <- calls(spec),
+            m != mod and vex_module?(m),
+            uniq: true,
+            do: m
+
+      collect(called ++ rest, MapSet.put(seen, mod), acc)
+    end
   end
 
   defp run(spec, sigs, results, opts) do
+    solve? = Keyword.fetch!(opts, :solve)
+
     case Translator.function(spec, sigs) do
       {:skip, reason, line} ->
         skip(spec, reason, line)
+
+      {:ok, tr} when not solve? ->
+        # A callee outside the requested modules: only its signature is needed.
+        {%Result{base(spec) | status: :unverified}, sig(spec, tr)}
 
       {:ok, tr} ->
         goals =
@@ -78,12 +119,16 @@ defmodule Vex.Verifier do
           end
 
         assumes =
-          for key <- tr.calls, not match?(%Result{status: :proved}, results[key]), do: fmt(key)
+          for key <- tr.calls,
+              not match?(%Result{status: :proved}, results[key]),
+              do: fmt(key, spec)
 
         result = %Result{base(spec) | status: status, goals: goals, assumes: Enum.sort(assumes)}
-        {result, %{spec: spec, params: tr.params, result: tr.result_sort}}
+        {result, sig(spec, tr)}
     end
   end
+
+  defp sig(spec, tr), do: %{spec: spec, params: tr.params, result: tr.result_sort}
 
   defp check(spec, tr, goal, i, opts) do
     script = Solver.script(tr, goal)
@@ -119,16 +164,16 @@ defmodule Vex.Verifier do
       line: spec.line
     }
 
-  # Callees first, using the local call graph. Returns the order and the set
-  # of functions in mutually recursive cycles.
-  defp order(specs, by_key) do
+  # Callees first. Returns the order and the set of functions in mutually
+  # recursive cycles (within or across modules).
+  defp order(by_key) do
     g = :digraph.new()
 
     try do
-      Enum.each(specs, &:digraph.add_vertex(g, &1.key))
+      Enum.each(Map.keys(by_key), &:digraph.add_vertex(g, &1))
 
-      for spec <- specs, callee <- callees(spec, by_key), callee != spec.key do
-        :digraph.add_edge(g, spec.key, callee)
+      for {key, spec} <- by_key, callee <- callees(spec, by_key), callee != key do
+        :digraph.add_edge(g, key, callee)
       end
 
       cyclic = g |> :digraph_utils.cyclic_strong_components() |> Enum.filter(&(length(&1) > 1))
@@ -147,23 +192,30 @@ defmodule Vex.Verifier do
     end
   end
 
-  defp callees(spec, by_key) do
+  defp callees(spec, by_key), do: spec |> calls() |> Enum.filter(&Map.has_key?(by_key, &1))
+
+  # Every `{module, name, arity}` a function's body calls, local or remote.
+  defp calls(spec) do
     spec.clauses
     |> Enum.map(& &1.body)
     |> Macro.prewalk([], fn
       {:|>, _, [l, {f, m, args}]}, acc when is_list(args) ->
         {{f, m, [l | args]}, acc}
 
+      {{:., _, [mod, f]}, _, args} = node, acc
+      when is_atom(mod) and is_atom(f) and is_list(args) ->
+        {node, [{mod, f, length(args)} | acc]}
+
       {f, _, args} = node, acc when is_atom(f) and is_list(args) ->
-        {node, [{f, length(args)} | acc]}
+        {node, [{spec.module, f, length(args)} | acc]}
 
       node, acc ->
         {node, acc}
     end)
     |> elem(1)
-    |> Enum.filter(&Map.has_key?(by_key, &1))
     |> Enum.uniq()
   end
 
-  defp fmt({name, arity}), do: "#{name}/#{arity}"
+  defp fmt({mod, name, arity}, %{module: mod}), do: "#{name}/#{arity}"
+  defp fmt({mod, name, arity}, _spec), do: "#{inspect(mod)}.#{name}/#{arity}"
 end

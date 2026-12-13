@@ -16,6 +16,16 @@ defmodule VexTest.WithRange do
   @type t :: %__MODULE__{r: Range.t()}
 end
 
+defmodule VexTest.Ping do
+  use Vex
+  def ping(n) when is_integer(n), do: VexTest.Pong.pong(n)
+end
+
+defmodule VexTest.Pong do
+  use Vex
+  def pong(n) when is_integer(n), do: VexTest.Ping.ping(n)
+end
+
 defmodule VexTest.Untyped do
   defstruct a: 0
 end
@@ -91,6 +101,9 @@ defmodule VexTest.Bad do
   ensures result.x > p.x
   @spec bump_x(p :: Vex.Examples.Point.t(), dx :: integer()) :: Vex.Examples.Point.t()
   def bump_x(p, dx), do: %{p | x: p.x + dx}
+
+  # Breaks the precondition of a function in another module.
+  def div_by_zero(a) when is_integer(a), do: Vex.Examples.safe_div(a, 0)
 
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
@@ -373,6 +386,16 @@ defmodule VexTest do
       refute Enum.any?(results, &(&1.name == :__struct__))
     end
 
+    test "calls to other modules", %{bad: bad} do
+      r = result(bad, :div_by_zero, 1)
+      assert failed_goal(r).desc == "precondition of Vex.Examples.safe_div/2: b != 0"
+      # Vex.Examples was not verified in this run, so its contract is unproved.
+      assert r.assumes == ["Vex.Examples.safe_div/2"]
+
+      [ping, pong] = Vex.verify([VexTest.Ping, VexTest.Pong])
+      assert ping.reason =~ "mutual recursion" and pong.reason =~ "mutual recursion"
+    end
+
     test "exit code is 1 on failure", %{bad: bad} do
       assert Vex.Report.exit_code(bad) == 1
     end
@@ -381,7 +404,7 @@ defmodule VexTest do
       results = Vex.verify(VexTest.Skips)
       assert Enum.all?(results, &(&1.status == :skipped))
       assert result(results, :untyped, 1).reason =~ "cannot infer the type of parameter `x`"
-      assert result(results, :stringy, 1).reason =~ "remote calls"
+      assert result(results, :stringy, 1).reason =~ "remote call to Integer.to_string/1"
       assert result(results, :uses_skipped, 1).reason =~ "calls untyped/1"
       assert result(results, :ping, 1).reason =~ "mutual recursion"
       assert result(results, :mixed, 1).reason =~ "mixed-type list"

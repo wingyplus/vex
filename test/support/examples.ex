@@ -124,6 +124,11 @@ defmodule Vex.Examples do
   @spec box(a :: integer(), b :: integer()) :: Box.t()
   def box(a, b), do: %Box{lo: min(a, b), hi: max(a, b)}
 
+  # Uses the contract of a function in another module.
+  ensures result >= 0
+  @spec far(p :: Vex.Examples.Point.t()) :: integer()
+  def far(p), do: Vex.Examples.Point.manhattan(p) + 1
+
   # Uses `fact/1`'s contract without looking at its body.
   requires n >= 0
   ensures result >= 2

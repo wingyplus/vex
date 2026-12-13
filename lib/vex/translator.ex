@@ -87,7 +87,7 @@ defmodule Vex.Translator do
   @doc """
   Returns `{:ok, translation}` or `{:skip, reason, line}`.
 
-  `sigs` maps `{name, arity}` of already-translated functions to
+  `sigs` maps `{module, name, arity}` of already-translated functions to
   `%{spec: spec, params: [{name, sort}], result: sort}`.
   """
   def function(spec, sigs) do
@@ -102,7 +102,7 @@ defmodule Vex.Translator do
 
     st = %St{
       spec: spec,
-      key: {spec.name, spec.arity},
+      key: {spec.module, spec.name, spec.arity},
       sigs: sigs,
       params: params,
       decls: Enum.map(params, fn {n, s} -> {param_const(n), s} end)
@@ -656,7 +656,28 @@ defmodule Vex.Translator do
   end
 
   defp expr({f, meta, args}, env, st) when is_atom(f) and is_list(args),
-    do: call(f, meta, args, env, st)
+    do: call({st.spec.module, f, length(args)}, "#{f}/#{length(args)}", meta, args, env, st)
+
+  # A call to a function of another module that uses Vex.
+  defp expr({{:., _, [mod, f]}, meta, args} = ast, env, st)
+       when is_atom(mod) and is_atom(f) and is_list(args) do
+    key = {mod, f, length(args)}
+
+    case st.sigs[key] do
+      %{spec: %{kind: :defp}} ->
+        unsupported(meta[:line], "#{inspect(mod)}.#{f}/#{length(args)} is private")
+
+      nil when key != st.key ->
+        unsupported(
+          meta[:line],
+          "remote call to #{inspect(mod)}.#{f}/#{length(args)}, which is not a verifiable " <>
+            "function of a module that uses Vex (`#{src(ast)}`)"
+        )
+
+      _ ->
+        call(key, "#{inspect(mod)}.#{f}/#{length(args)}", meta, args, env, st)
+    end
+  end
 
   defp expr({{:., _, _}, meta, _} = ast, _env, _st),
     do: unsupported(meta[:line], "remote calls are not supported (`#{src(ast)}`)")
@@ -712,10 +733,8 @@ defmodule Vex.Translator do
 
   # -- calls -------------------------------------------------------------------
 
-  defp call(f, meta, args, env, st) do
+  defp call(key, name, meta, args, env, st) do
     line = meta[:line]
-    key = {f, length(args)}
-    name = "#{f}/#{length(args)}"
 
     if st.mode in [:contract, :callsite, :guard] do
       unsupported(line, "calls to #{name} are not allowed in contracts or guards")
@@ -730,7 +749,7 @@ defmodule Vex.Translator do
           {sig.spec, sig.params, sig.result}
 
         true ->
-          unsupported(line, "call to #{name}, which is not a verifiable function of this module")
+          unsupported(line, "call to #{name}, which is not a verifiable function")
       end
 
     {vals, st} = Enum.map_reduce(args, st, &expr(&1, env, &2))
