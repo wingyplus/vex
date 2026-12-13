@@ -50,7 +50,7 @@ defmodule Vex.Translator do
   alias State, as: St
 
   @type_tests [:is_integer, :is_number, :is_boolean, :is_list, :is_atom, :is_tuple, :is_struct]
-  alias Vex.{Sort, Structs}
+  alias Vex.{Inferred, Sort, Structs}
 
   @prelude """
   (declare-datatypes ((Rng 0)) (((rng (rfirst Int) (rlast Int) (rstep Int)))))
@@ -131,7 +131,16 @@ defmodule Vex.Translator do
             Sort.ground(sort)
           catch
             :vex_sort_unknown ->
-              unsupported(spec.line, "cannot infer the result type of #{fa(spec)}; add a @spec")
+              case Inferred.result(spec.module, spec.name, spec.arity) |> inferred_sort() do
+                nil ->
+                  unsupported(
+                    spec.line,
+                    "cannot infer the result type of #{fa(spec)}; add a @spec"
+                  )
+
+                sort ->
+                  Sort.ground(sort)
+              end
           end
 
         sort ->
@@ -1210,7 +1219,22 @@ defmodule Vex.Translator do
             uniq: true,
             do: s
 
-      case sorts ++ from_spec do
+      # Elixir's inferred type fills in what the code and @spec leave open:
+      # no type at all, or an unknown list element type.
+      known = sorts ++ from_spec
+      joined = Enum.reduce(known, :any, &Sort.join(&2, &1))
+
+      inferred =
+        if known == [] or Sort.ground(joined) != joined do
+          case Inferred.param(spec.module, spec.name, spec.arity, i) |> inferred_sort() do
+            nil -> []
+            s -> if known == [] or Sort.unify(joined, s) != :error, do: [s], else: []
+          end
+        else
+          []
+        end
+
+      case known ++ inferred do
         [] ->
           unsupported(
             spec.line,
@@ -1693,6 +1717,17 @@ defmodule Vex.Translator do
   # Splits a non-empty list AST (`[a, b]`, `[a | t]`) into head and tail AST.
   defp uncons([{:|, _, [h, t]}]), do: {h, t}
   defp uncons([h | rest]), do: {h, rest}
+
+  # Only the sort of an inferred type is used (see `Vex.Inferred`); nil for
+  # none, or for one with ranges (inference reports them as plain maps).
+  defp inferred_sort(nil), do: nil
+
+  defp inferred_sort(type) do
+    case Sort.from_type(type) do
+      nil -> nil
+      s -> if Sort.contains_range?(s), do: nil, else: s
+    end
+  end
 
   # A missing type is nil, which is also the typespec of the atom `nil`.
   defp spec_param(%{types: %{params: ps}}, i) when is_list(ps) and i < length(ps),

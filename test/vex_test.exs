@@ -473,6 +473,11 @@ defmodule VexTest do
       assert [{"res", ":other_atom_" <> _}] = failed_goal(r).counterexample
     end
 
+    test "types inferred by Elixir fill in missing ones" do
+      assert Vex.Inferred.param(Vex.Examples, :half, 1, 0) == quote(do: integer())
+      assert Vex.Inferred.types(VexTest.Bad) == %{}, "modules compiled in memory have none"
+    end
+
     test "calls to other modules", %{bad: bad} do
       r = result(bad, :div_by_zero, 1)
       assert failed_goal(r).desc == "precondition of Vex.Examples.safe_div/2: b != 0"

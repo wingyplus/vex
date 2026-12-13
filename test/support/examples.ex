@@ -241,4 +241,14 @@ defmodule Vex.Examples do
   # `pos_integer()` is checked of the result and assumed of the argument.
   @spec succ(n :: non_neg_integer()) :: pos_integer()
   def succ(n), do: n + 1
+
+  # No @spec or guard: Elixir's type inference says `x` is an integer,
+  # because div/2 needs one.
+  requires x >= 0
+  ensures result * 2 <= x
+  def half(x), do: div(x, 2)
+
+  # Inferred: `b` is a boolean (`not/1` needs one).
+  ensures result != b
+  def flip(b), do: not b
 end

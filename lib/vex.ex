@@ -97,6 +97,19 @@ defmodule Vex do
   union. A list parameter needs a known element type, usually from `@spec`,
   or it is skipped.
 
+  When none of these gives a type, Vex falls back on the type Elixir's own
+  type checker inferred (stored in the module's `.beam` file):
+
+      requires x >= 0
+      ensures result * 2 <= x
+      def half(x), do: div(x, 2)   # x is an integer: div/2 needs one
+
+  Only the plain type is taken from inference, never which atoms or integers:
+  inference describes what the code can handle, which is not a guarantee
+  about its callers. It rarely knows list element types, and modules compiled
+  in memory (from `.exs` files) have no `.beam` to read. The format is
+  internal to Elixir; if it changes, Vex simply gets no inferred types.
+
   **The proof assumes inputs have these types.** It does not check them.
 
   ## Atoms, tuples and unions
