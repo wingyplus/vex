@@ -2,7 +2,11 @@ defmodule Vex.Sort do
   @moduledoc false
   # Value types of the verified subset and their SMT-LIB encoding.
   #
-  #   :int | :bool | {:list, sort} | :any
+  #   :int | :bool | :range | {:list, sort} | :any
+  #
+  # A range is the SMT record `(rng first last step)`. Ranges are scalars
+  # only: lists of ranges are not supported, so every range value that
+  # reaches the solver is known to have a non-zero step.
   #
   # `:any` only appears as the element type of a list literal whose element
   # type is not known yet (e.g. `[]`). Its SMT term carries a placeholder that
@@ -15,6 +19,7 @@ defmodule Vex.Sort do
 
   def smt(:int), do: "Int"
   def smt(:bool), do: "Bool"
+  def smt(:range), do: "Rng"
   def smt({:list, s}), do: "(Lst #{smt(s)})"
   def smt(:any), do: @any
 
@@ -49,6 +54,7 @@ defmodule Vex.Sort do
 
   def show(:int), do: "integer"
   def show(:bool), do: "boolean"
+  def show(:range), do: "range"
   def show(:any), do: "term"
   def show({:list, s}), do: "[#{show(s)}]"
 
@@ -65,6 +71,10 @@ defmodule Vex.Sort do
   def from_type({:.., _, [_, _]}), do: :int
   def from_type({:boolean, _, args}) when args in [[], nil], do: :bool
   def from_type(b) when is_boolean(b), do: :bool
+
+  def from_type({{:., _, [{:__aliases__, _, [:Range]}, :t]}, _, args}) when args in [[], nil],
+    do: :range
+
   def from_type([]), do: {:list, :any}
   def from_type({:list, _, args}) when args in [[], nil], do: {:list, :any}
   def from_type([t]), do: list_of(t)
@@ -74,6 +84,7 @@ defmodule Vex.Sort do
   defp list_of(t) do
     case from_type(t) do
       nil -> nil
+      :range -> nil
       s -> {:list, s}
     end
   end

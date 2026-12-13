@@ -115,6 +115,7 @@ defmodule Vex.Solver do
   defp value(["as", "lnil", _]), do: []
   defp value(["-", n]), do: -value(n)
   defp value(["lcons", h, t]), do: [value(h) | value(t)]
+  defp value(["rng", f, l, st]), do: Range.new(value(f), value(l), value(st))
 
   defp value(atom) when is_binary(atom) do
     case Integer.parse(atom) do

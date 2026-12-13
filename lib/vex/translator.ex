@@ -5,7 +5,8 @@ defmodule Vex.Translator do
   #
   # Model:
   #   * Elixir integers -> SMT `Int` (unbounded, like the BEAM), booleans ->
-  #     `Bool`, proper lists -> the datatype `(Lst T)` (see `Vex.Sort`).
+  #     `Bool`, proper lists -> the datatype `(Lst T)`, ranges -> the record
+  #     `(rng first last step)` (see `Vex.Sort`).
   #   * Parameter types come from `@spec`, `is_integer/1` / `is_boolean/1` /
   #     `is_list/1` guards, and literal and list patterns. They are assumptions:
   #     the function is proved for inputs of those types.
@@ -46,6 +47,7 @@ defmodule Vex.Translator do
   alias Vex.Sort
 
   @prelude """
+  (declare-datatypes ((Rng 0)) (((rng (rfirst Int) (rlast Int) (rstep Int)))))
   (declare-datatypes ((Lst 1)) ((par (T) ((lnil) (lcons (lhd T) (ltl (Lst T)))))))
   (define-fun ex_div ((a Int) (b Int)) Int
     (ite (= (>= a 0) (> b 0)) (div (abs a) (abs b)) (- (div (abs a) (abs b)))))
@@ -101,6 +103,8 @@ defmodule Vex.Translator do
       params: params,
       decls: Enum.map(params, fn {n, s} -> {param_const(n), s} end)
     }
+
+    st = Enum.reduce(params, st, fn {n, s}, st -> well_formed(st, param_const(n), s) end)
 
     {reqs, st} = contract_list(spec.requires, env, st, [])
 
@@ -295,6 +299,20 @@ defmodule Vex.Translator do
     end
   end
 
+  defp pattern({op, _, args}, {t, s}, env, bound, line)
+       when op in [:.., :..//] and length(args) in [2, 3] do
+    if s == :range do
+      fields = Enum.zip(args, ["rfirst", "rlast", "rstep"])
+
+      Enum.reduce(fields, {[], env, bound}, fn {p, f}, {cs, env, bound} ->
+        {c, env, bound} = pattern(p, {"(#{f} #{t})", :int}, env, bound, line)
+        {cs ++ c, env, bound}
+      end)
+    else
+      {["false"], env, bound}
+    end
+  end
+
   defp pattern({:=, _, [a, b]}, val, env, bound, line) do
     {c1, env, bound} = pattern(a, val, env, bound, line)
     {c2, env, bound} = pattern(b, val, env, bound, line)
@@ -317,6 +335,9 @@ defmodule Vex.Translator do
     {{tt, stl}, st} = expr(rest, env, st)
 
     case Sort.unify(stl, {:list, sh}) do
+      {:ok, {:list, :range}} ->
+        unsupported(line_of(h) || st.spec.line, "lists of ranges are not supported")
+
       {:ok, {:list, e} = ls} ->
         {{"(lcons #{Sort.cast(th, sh, e)} #{Sort.cast(tt, stl, ls)})", ls}, st}
 
@@ -366,31 +387,51 @@ defmodule Vex.Translator do
     {{term, s}, fact(st, "(= #{lr} (+ #{la} #{lb}))")}
   end
 
-  # `x in lo..hi`. A literal range with lo > hi counts down, so take both orders.
-  defp expr({:in, _, [x, {:.., _, [lo, hi]}]}, env, st) do
-    {{tx, _}, st} = int!(x, env, st)
-    {{tlo, _}, st} = int!(lo, env, st)
-    {{thi, _}, st} = int!(hi, env, st)
-
-    term =
-      "(or (and (<= #{tlo} #{tx}) (<= #{tx} #{thi})) (and (<= #{thi} #{tx}) (<= #{tx} #{tlo})))"
-
-    {{term, :bool}, st}
+  # `first..last` counts down when first > last.
+  defp expr({:.., _, [a, b]}, env, st) do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    {{"(rng #{ta} #{tb} (ite (<= #{ta} #{tb}) 1 (- 1)))", :range}, st}
   end
 
-  defp expr({:in, meta, [x, l]} = ast, env, st) do
+  defp expr({:..//, meta, [a, b, step]} = ast, env, st) do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    {{ts, _}, st} = int!(step, env, st)
+    # A literal non-zero step needs no goal, which also lets `x in a..b//2`
+    # appear in guards.
+    st =
+      if is_integer(step) and step != 0,
+        do: st,
+        else:
+          goal(st, "(not (= #{ts} 0))", "range step is non-zero in `#{src(ast)}`", meta[:line])
+
+    {{"(rng #{ta} #{tb} #{ts})", :range}, st}
+  end
+
+  defp expr({{:., _, [r, field]}, meta, []}, env, st) when field in [:first, :last, :step] do
+    {{t, s}, st} = expr(r, env, st)
+    if s != :range, do: unsupported(meta[:line], "`.#{field}` is only supported on ranges")
+    {{"(r#{field} #{t})", :int}, st}
+  end
+
+  defp expr({{:., _, [{:__aliases__, _, [:Range]}, :size]}, _, [r]}, env, st) do
+    {{t, _}, st} = typed!(r, env, st, :range)
+    {{range_size(t), :int}, st}
+  end
+
+  defp expr({:in, meta, [x, r]} = ast, env, st) do
     {{tx, sx}, st} = expr(x, env, st)
-    {{tl, {:list, e} = sl}, st} = list!(l, env, st)
+    {{tr, sr}, st} = expr(r, env, st)
 
-    {:list, ge} =
-      s =
-      case Sort.unify(sx, e) do
-        {:ok, u} -> Sort.ground({:list, u})
-        :error -> unsupported(meta[:line], "`#{src(ast)}` compares values of different types")
-      end
+    case sr do
+      :range ->
+        tx = cast!(tx, sx, :int, meta[:line], "the left side of `#{src(ast)}`")
+        {{range_mem(tx, tr), :bool}, st}
 
-    {term, st} = mem_term(st, Sort.cast(tx, sx, ge), Sort.cast(tl, sl, s), s)
-    {{term, :bool}, st}
+      _ ->
+        list_in(ast, {tx, sx}, {tr, sr}, st)
+    end
   end
 
   defp expr({:__vex_unsupported_body__, keys}, _env, st),
@@ -482,6 +523,11 @@ defmodule Vex.Translator do
     {{tb, _}, st} = int!(b, env, st)
     cmp = if op == :max, do: ">=", else: "<="
     {{"(ite (#{cmp} #{ta} #{tb}) #{ta} #{tb})", :int}, st}
+  end
+
+  defp expr({:is_struct, _, [a, {:__aliases__, _, [:Range]}]}, env, st) do
+    {{_, sort}, st} = expr(a, env, st)
+    {{to_string(sort == :range), :bool}, st}
   end
 
   defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean, :is_list] do
@@ -665,9 +711,12 @@ defmodule Vex.Translator do
   defp termination(st, cenv, line) do
     measure =
       st.spec.decreases ||
-        case Enum.find(st.params, fn {_, s} -> s == :int or match?({:list, _}, s) end) do
+        case Enum.find(st.params, fn {_, s} -> s in [:int, :range] or match?({:list, _}, s) end) do
           {n, :int} ->
             {n, [], nil}
+
+          {n, :range} ->
+            {{:., [], [{:__aliases__, [], [:Range]}, :size]}, [], [{n, [], nil}]}
 
           {n, _list} ->
             {:length, [], [{n, [], nil}]}
@@ -675,7 +724,7 @@ defmodule Vex.Translator do
           nil ->
             unsupported(
               line,
-              "recursive call needs an integer or list parameter, or a `decreases` clause"
+              "recursive call needs an integer, list or range parameter, or a `decreases` clause"
             )
         end
 
@@ -693,7 +742,8 @@ defmodule Vex.Translator do
 
   defp fresh(st, sort) do
     name = "|r_#{st.counter}|"
-    {name, %{st | counter: st.counter + 1, decls: [{name, sort} | st.decls]}}
+    st = %{st | counter: st.counter + 1, decls: [{name, sort} | st.decls]}
+    {name, well_formed(st, name, sort)}
   end
 
   # -- contracts ---------------------------------------------------------------
@@ -794,6 +844,9 @@ defmodule Vex.Translator do
     [{:list, elem} | pattern_sorts(rest, g, l)]
   end
 
+  defp pattern_sorts({op, _, args}, _g, _l) when op in [:.., :..//] and length(args) in [2, 3],
+    do: [:range]
+
   defp pattern_sorts(n, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts({:-, _, [n]}, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts(b, _g, _l) when is_boolean(b), do: [:bool]
@@ -805,10 +858,20 @@ defmodule Vex.Translator do
   defp pattern_sorts({v, _, ctx}, guards, _l) when is_atom(v) and is_atom(ctx) do
     {_, acc} =
       Macro.prewalk(guards, [], fn
-        {:is_integer, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:int | acc]}
-        {:is_boolean, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:bool | acc]}
-        {:is_list, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [{:list, :any} | acc]}
-        n, acc -> {n, acc}
+        {:is_integer, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
+          {n, [:int | acc]}
+
+        {:is_boolean, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
+          {n, [:bool | acc]}
+
+        {:is_list, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
+          {n, [{:list, :any} | acc]}
+
+        {:is_struct, _, [{^v, _, c}, {:__aliases__, _, [:Range]}]} = n, acc when is_atom(c) ->
+          {n, [:range | acc]}
+
+        n, acc ->
+          {n, acc}
       end)
 
     acc
@@ -893,6 +956,45 @@ defmodule Vex.Translator do
     term = "(#{fun_name(:len, sort)} #{t})"
     {term, st |> use_fun(:len, sort) |> fact("(>= #{term} 0)")}
   end
+
+  defp list_in({:in, meta, [_, l]} = ast, {tx, sx}, {tl, sl}, st) do
+    e =
+      case Sort.unify(sl, {:list, :any}) do
+        {:ok, {:list, e}} -> e
+        :error -> unsupported(line_of(l) || meta[:line], "`#{src(l)}` is not a list or a range")
+      end
+
+    {:list, ge} =
+      s =
+      case Sort.unify(sx, e) do
+        {:ok, u} -> Sort.ground({:list, u})
+        :error -> unsupported(meta[:line], "`#{src(ast)}` compares values of different types")
+      end
+
+    {term, st} = mem_term(st, Sort.cast(tx, sx, ge), Sort.cast(tl, sl, s), s)
+    {{term, :bool}, st}
+  end
+
+  # `x in r` for a range: within bounds and on a step.
+  defp range_mem(x, r) do
+    {f, l, st} = {"(rfirst #{r})", "(rlast #{r})", "(rstep #{r})"}
+
+    "(and (or (and (> #{st} 0) (<= #{f} #{x}) (<= #{x} #{l})) " <>
+      "(and (< #{st} 0) (<= #{l} #{x}) (<= #{x} #{f}))) " <>
+      "(= (ex_rem (- #{x} #{f}) #{st}) 0))"
+  end
+
+  # Range.size/1: 0 for an empty range, else div(last - first, step) + 1.
+  defp range_size(r) do
+    {f, l, st} = {"(rfirst #{r})", "(rlast #{r})", "(rstep #{r})"}
+
+    "(ite (or (and (> #{st} 0) (> #{f} #{l})) (and (< #{st} 0) (< #{f} #{l}))) 0 " <>
+      "(+ (ex_div (- #{l} #{f}) #{st}) 1))"
+  end
+
+  # Values that are ranges always have a non-zero step.
+  defp well_formed(st, t, :range), do: fact(st, "(not (= (rstep #{t}) 0))")
+  defp well_formed(st, _t, _sort), do: st
 
   # `x in l`. When `l` is an `a ++ b` built by this translation, also assert
   # `x in a ++ b == (x in a or x in b)`, recursively.

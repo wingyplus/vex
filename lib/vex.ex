@@ -1,10 +1,7 @@
 defmodule Vex do
-  @moduledoc """
-  Design-by-contract and SMT-based formal verification for a subset of Elixir.
-
-  Inspired by V's `v verify`. Attach contracts to a function with the
-  `requires/1`, `ensures/1` and `decreases/1` macros placed right before its
-  first clause:
+  @moduledoc ~S"""
+  Design-by-contract and SMT-based formal verification for a subset of Elixir,
+  inspired by [V's `v verify`](https://github.com/vlang/v/blob/master/doc/formal_verification.md).
 
       defmodule MyMath do
         use Vex
@@ -19,21 +16,184 @@ defmodule Vex do
         def fact(n) when is_integer(n) and n > 0, do: n * fact(n - 1)
       end
 
-  Contracts do two things:
+  ```text
+  $ mix vex.verify
+  MyMath.safe_div/2 - proved (5 goals)
+  MyMath.fact/1 - proved (5 goals)
+  ```
 
-    * **Runtime checks.** Outside `:prod`, every call checks the
-      preconditions on entry and the postconditions on return, and raises
-      `Vex.ContractError` when one is violated. You can set this explicitly
-      with `config :vex, runtime_checks: true | false`; this is read at
-      compile time.
+  Contracts are checked in two ways:
 
-    * **Static proof.** `mix vex.verify` (or `Vex.verify/2`) translates each
-      function to SMT-LIB and asks Z3 to prove its contracts for *all* inputs.
-      It also proves these properties automatically: no division by zero, some
-      function/case/cond clause always matches, and direct recursion
-      terminates.
+    * **At runtime.** Outside `:prod`, each call checks `requires` on entry
+      and `ensures` on return, and raises `Vex.ContractError` on a violation.
+      Set `config :vex, runtime_checks: true | false` to choose explicitly;
+      it is read at compile time.
 
-  See the README for the supported subset.
+    * **Statically**, with `mix vex.verify` (see `Mix.Tasks.Vex.Verify`) or
+      `verify/2`: every function is translated to SMT-LIB, and Z3 proves the
+      contracts for *all* inputs or returns a counterexample.
+
+  ## Contracts
+
+  Put these before a function's first clause:
+
+  | Macro            | Meaning                                         |
+  | ---------------- | ----------------------------------------------- |
+  | `requires expr`  | Precondition, over parameter names              |
+  | `ensures expr`   | Postcondition; `result` is the return value     |
+  | `decreases expr` | Termination measure for direct recursion        |
+
+  A contract refers to parameters by name. Each name comes from the first
+  of these that names the position:
+
+    1. a bodyless head, like `def f(a, b)`
+    2. a clause that binds the position to a plain variable, so `def fact(0)`
+       followed by `def fact(n)` names the parameter `n` (`[h | t] = xs` counts)
+    3. a named `@spec` argument, like `@spec f(xs :: [integer()]) :: integer()`
+
+  ## What gets proved
+
+  Without any annotations:
+
+    * no division by zero (`div/2`, `rem/2`)
+    * some function clause matches (no `FunctionClauseError`), and likewise
+      for `case` (`CaseClauseError`), `cond` (`CondClauseError`) and `=`
+      (`MatchError`)
+    * `hd/1` and `tl/1` get a non-empty list
+    * a range step is non-zero
+    * direct recursion terminates
+    * callees' `requires` hold at every call site
+
+  With contracts:
+
+    * `ensures` holds on every return, assuming `requires`
+    * `requires` is satisfiable
+
+  Calls are **modular**: a caller relies only on the callee's contract, never
+  on its body. A callee with no contract therefore tells the caller nothing
+  about its result.
+
+  ## Types
+
+  The supported types are integers (unbounded, as on the BEAM), booleans,
+  proper lists of these (nested too), and ranges. A parameter's type comes
+  from its `@spec` (`integer()`, `non_neg_integer()`, `boolean()`,
+  `[t]`, `list(t)`, `Range.t()`, ...), from `is_integer/1`, `is_boolean/1`,
+  `is_list/1` or `is_struct(x, Range)` guards, or from literal, list and range
+  patterns. A list parameter needs a known element type, usually from
+  `@spec`, or it is skipped.
+
+  **The proof assumes inputs have these types.** It does not check them.
+
+  ## Lists
+
+      ensures length(result) == length(xs)
+      @spec double(xs :: [integer()]) :: [integer()]
+      def double([]), do: []
+      def double([h | t]), do: [2 * h | double(t)]
+
+      requires xs != []
+      @spec first(xs :: [integer()]) :: integer()
+      def first(xs), do: hd(xs)
+
+      ensures length(result) == length(xs) + length(ys)
+      @spec concat(xs :: [integer()], ys :: [integer()]) :: [integer()]
+      def concat(xs, ys), do: xs ++ ys
+
+  Supported: `[]`, `[a, b]`, `[h | t]` as values and patterns, `length/1`,
+  `hd/1`, `tl/1`, `++`, `x in list`, and `==`.
+
+  `length/1`, `++` and `in` are recursive SMT functions. Z3 can't prove
+  general facts about them by induction. For each term the translation
+  creates, Vex therefore also asserts `length(l) >= 0`,
+  `length(a ++ b) == length(a) + length(b)` and
+  `x in a ++ b == (x in a or x in b)`. Other list properties that need
+  induction, such as `x in reverse(xs)`, may come back `unknown`.
+
+  A failed goal on a list gives the counterexample as an Elixir list, such
+  as `xs = [3, 7]`.
+
+  ## Ranges
+
+      requires lo <= hi
+      ensures result in lo..hi
+      @spec clamp(x :: integer(), lo :: integer(), hi :: integer()) :: integer()
+      def clamp(x, lo, hi), do: x |> max(lo) |> min(hi)
+
+      requires r.step == 1
+      ensures result == Range.size(r)
+      @spec count(r :: Range.t()) :: non_neg_integer()
+      def count(first..last//1) do
+        if first > last, do: 0, else: 1 + count((first + 1)..last//1)
+      end
+
+  Supported: `a..b` (counting down when `a > b`), `a..b//step`,
+  `first..last//step` patterns, `r.first`, `r.last`, `r.step`,
+  `Range.size/1`, `x in range` (which respects the step, also in guards), and
+  `==`. Lists of ranges are not supported.
+
+  ## Termination with `decreases`
+
+  Each directly recursive call must make the measure smaller while keeping it
+  `>= 0`. By default the measure is the first parameter that is an integer
+  `n`, a list `xs` or a range `r`: `n`, `length(xs)` or `Range.size(r)`. That
+  doesn't work for `gcd`, because `gcd(4, 6)` calls `gcd(6, 4)`:
+
+      requires a >= 0 and b >= 0
+      decreases b
+      ensures result >= 0
+      def gcd(a, 0) when is_integer(a), do: a
+      def gcd(a, b) when is_integer(a) and is_integer(b), do: gcd(b, rem(a, b))
+
+  Without `decreases b`, the proof fails:
+
+  ```text
+  FAILED: termination: `a` decreases and stays non-negative (lib/my_math.ex:4)
+    counterexample: a = 0, b = 1
+  ```
+
+  The measure can be any integer expression over the parameters, such as
+  `decreases hi - lo` or `decreases length(xs)`.
+
+  ## Supported code
+
+    * Expressions: `+ - *`, `div`, `rem` (truncating, BEAM semantics), `abs`,
+      `max`, `min`, comparisons, `and/or/not/&&/||/!`, and the type tests
+      above.
+    * Control: multi-clause functions with guards, `if`/`unless` (with
+      `else`), `cond`, `case` (literal, variable, pin, list and range patterns,
+      guards), `x = expr` bindings, `|>`.
+    * Calls: local calls to other verifiable functions in the same module, and
+      direct recursion.
+
+  Everything else is **skipped**, with the reason reported. That includes
+  remote calls (such as `Enum`; `Range.size/1` is the exception), floats,
+  maps, tuples, other structs, improper or mixed-type lists, anonymous
+  functions, mutual recursion, `try`/`rescue`, processes, and calls to skipped
+  functions. Skipped does not mean failed, but by default `mix vex.verify`
+  exits with 3 when anything is skipped.
+
+  ## How it works
+
+    1. `use Vex` installs an `@on_definition` hook that records each clause's
+       AST (before expansion) and the pending contract, plus a
+       `@before_compile` hook that emits `__vex__/0` metadata and, if enabled,
+       runtime wrappers built with `defoverridable` and `super`.
+    2. `Vex.Translator` turns the clauses into an `ite` chain over SMT terms.
+       Each partial operation becomes a goal guarded by its path condition.
+       Each call gets a fresh result constant, constrained by the callee's
+       `ensures`.
+    3. `Vex.Solver` writes one SMT-LIB query per goal (`assert (not goal)`) and
+       runs Z3. `unsat` means proved; `sat` means failed, with a
+       counterexample.
+
+  ## Trust and limits
+
+    * Z3's answers are trusted; no proof certificates are produced.
+    * Parameter types are assumptions, not checks.
+    * Only direct recursion gets a termination proof.
+    * Runtime checks do not need the solver and are left out of `:prod`
+      builds.
   """
 
   @doc false

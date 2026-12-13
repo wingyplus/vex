@@ -56,6 +56,15 @@ defmodule VexTest.Bad do
   @spec bad_first(x :: integer(), xs :: [integer()]) :: integer()
   def bad_first(x, xs), do: hd(xs) + x
 
+  # The step may be zero.
+  @spec make_range(a :: integer(), b :: integer(), s :: integer()) :: Range.t()
+  def make_range(a, b, s), do: a..b//s
+
+  # An empty range has no first element in it.
+  ensures result in r
+  @spec range_first(r :: Range.t()) :: integer()
+  def range_first(r), do: r.first
+
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
   ensures result * b <= a
@@ -137,6 +146,23 @@ defmodule VexTest.Lists do
   ensures [] in result
   @spec with_empty(rows :: [[integer()]]) :: [[integer()]]
   def with_empty(rows), do: rows ++ [[]]
+
+  # A non-empty range contains its first element, whatever the step.
+  requires Range.size(r) > 0
+  ensures result in r
+  @spec nonempty_first(r :: Range.t()) :: integer()
+  def nonempty_first(r), do: r.first
+
+  # Decreasing ranges, stepped ranges in guards, and range patterns.
+  ensures result in [-1, 0, 1, 2]
+  @spec classify(x :: integer()) :: integer()
+  def classify(x) when x in 10..1, do: -1
+  def classify(x) when x in 11..20//3, do: 2
+  def classify(x) when is_integer(x), do: if(x in 21..30//3, do: 1, else: 0)
+
+  ensures result == r.step
+  @spec step_of(r :: Range.t()) :: integer()
+  def step_of(_first.._last//step = r) when is_struct(r, Range), do: step
 
   # Passes list literals to another function.
   @spec twice(a :: integer()) :: integer()
@@ -281,6 +307,17 @@ defmodule VexTest do
       assert {"xs", "[]"} in goal.counterexample
     end
 
+    test "ranges", %{bad: bad} do
+      goal = failed_goal(result(bad, :make_range, 3))
+      assert goal.desc =~ "range step is non-zero"
+      assert {"s", "0"} in goal.counterexample
+
+      [{"r", r}] = failed_goal(result(bad, :range_first, 1)).counterexample
+      {range, []} = Code.eval_string(r)
+      assert %Range{} = range
+      assert Range.size(range) == 0
+    end
+
     test "exit code is 1 on failure", %{bad: bad} do
       assert Vex.Report.exit_code(bad) == 1
     end
@@ -312,6 +349,9 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.naive_reverse([1, 2, 3]) == [3, 2, 1]
     assert Vex.Examples.member?(2, [1, 2]) and not Vex.Examples.member?(5, [1, 2])
     assert Enum.map([2, 7, 42], &Vex.Examples.rank/1) == [2, 3, 1]
+    assert Vex.Examples.count_range(3..7//1) == 5
+    assert Vex.Examples.clamp_in(50, 0, 10) == 10
+    assert_raise Vex.ContractError, fn -> Vex.Examples.count_range(1..5//2) end
     assert_raise Vex.ContractError, fn -> Vex.Examples.first([]) end
   end
 

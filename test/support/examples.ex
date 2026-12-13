@@ -90,6 +90,27 @@ defmodule Vex.Examples do
   def rank(x) when x in 4..10, do: 3
   def rank(_), do: 1
 
+  # -- ranges ------------------------------------------------------------------
+
+  requires lo <= hi
+  ensures result in lo..hi
+  @spec clamp_in(x :: integer(), lo :: integer(), hi :: integer()) :: integer()
+  def clamp_in(x, lo, hi), do: x |> max(lo) |> min(hi)
+
+  requires x in 0..100//5
+  ensures rem(result, 5) == 0
+  @spec next_multiple_of_5(x :: integer()) :: integer()
+  def next_multiple_of_5(x), do: x + 5
+
+  # Recursion on a range terminates by Range.size/1 by default. The @spec
+  # names the parameter `r` for the contracts.
+  requires r.step == 1
+  ensures result == Range.size(r)
+  @spec count_range(r :: Range.t()) :: non_neg_integer()
+  def count_range(first..last//1) do
+    if first > last, do: 0, else: 1 + count_range((first + 1)..last//1)
+  end
+
   # Uses `fact/1`'s contract without looking at its body.
   requires n >= 0
   ensures result >= 2
