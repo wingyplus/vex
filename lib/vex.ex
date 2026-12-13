@@ -63,9 +63,12 @@ defmodule Vex do
     * a range step is non-zero
     * direct recursion terminates
     * callees' `requires` hold at every call site
-    * where a `@spec` names atoms (`:on | :off`) or union members
-      (`{:ok, integer()} | :error`): the result is one of them, and so is
-      each argument passed to the function
+    * what a `@spec` says beyond the plain type, for the result and for
+      every argument passed to the function: the atoms it names
+      (`:on | :off`), which union members (`{:ok, integer()} | :error`), and
+      integer refinements (`non_neg_integer()`, `pos_integer()`,
+      `neg_integer()`, `1..10`, literals). Element types inside lists are not
+      refined.
 
   With contracts:
 
@@ -115,6 +118,12 @@ defmodule Vex do
   `integer() | nil` is skipped with a hint. `elem/2` (with a literal index),
   `tuple_size/1`, `==` across types (always false) and `if` without `else`
   (returns `nil`) work as in Elixir.
+
+  A pattern such as `{:ok, v}` can fit several members of a union by type,
+  like both tuples of `{:ok, integer()} | {:error, atom()}`. Vex then treats
+  each member separately; one whose code doesn't fit (here `v + 1` on an
+  atom) is dropped, with a goal that it can't be reached. The atoms in the
+  `@spec` prove that goal.
 
   The atoms a `@spec` lists are part of the proof. With
   `@spec sign(integer()) :: :neg | :zero | :pos`, Vex proves `sign/1` returns

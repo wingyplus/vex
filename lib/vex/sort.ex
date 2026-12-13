@@ -232,7 +232,8 @@ defmodule Vex.Sort do
   def from_type({:.., _, [_, _]}), do: :int
   def from_type({:boolean, _, args}) when args in [[], nil], do: :bool
   def from_type(b) when is_boolean(b), do: :bool
-  def from_type({:atom, _, args}) when args in [[], nil], do: :atom
+  # `atom()` includes `true` and `false`.
+  def from_type({:atom, _, args}) when args in [[], nil], do: {:union, [:atom, :bool]}
   def from_type(a) when is_atom(a), do: :atom
 
   def from_type({{:., _, [Range, :t]}, _, args}) when args in [[], nil], do: :range
@@ -308,6 +309,20 @@ defmodule Vex.Sort do
   defp single_pred(t, :atom, a) when is_atom(a) and not is_boolean(a),
     do: {"(= #{t} #{atom_const(a)})", [a]}
 
+  defp single_pred(t, :bool, b) when is_boolean(b), do: {"(= #{t} #{b})", []}
+
+  defp single_pred(t, :int, type) do
+    case type do
+      {:non_neg_integer, _, a} when a in [[], nil] -> {"(>= #{t} 0)", []}
+      {:pos_integer, _, a} when a in [[], nil] -> {"(> #{t} 0)", []}
+      {:neg_integer, _, a} when a in [[], nil] -> {"(< #{t} 0)", []}
+      n when is_integer(n) -> {"(= #{t} #{int(n)})", []}
+      {:-, _, [n]} when is_integer(n) -> {"(= #{t} #{int(-n)})", []}
+      {:.., _, [a, b]} -> {"(and (<= #{int(a)} #{t}) (<= #{t} #{int(b)}))", []}
+      _ -> {"true", []}
+    end
+  end
+
   defp single_pred(t, {:tuple, ss} = ts, type) do
     elems =
       case type do
@@ -357,6 +372,10 @@ defmodule Vex.Sort do
       do: {"true", []},
       else: {or_(Enum.map(results, &elem(&1, 0))), Enum.flat_map(results, &elem(&1, 1))}
   end
+
+  defp int({:-, _, [n]}), do: int(-n)
+  defp int(n) when n < 0, do: "(- #{-n})"
+  defp int(n), do: Integer.to_string(n)
 
   defp alternatives({op, _, [a, b]}) when op in [:|, :or], do: alternatives(a) ++ alternatives(b)
   defp alternatives({:dynamic, _, [t]}), do: alternatives(t)

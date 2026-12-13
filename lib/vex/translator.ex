@@ -201,16 +201,20 @@ defmodule Vex.Translator do
     terms = Enum.map(st.params, fn {n, s} -> {param_const(n), s} end)
 
     {arms, st} =
-      Enum.map_reduce(spec.clauses, st, fn cl, st ->
-        {conds, cenv, st} = match_clause(cl.args, terms, cl.guards, %{}, st, cl.line)
-        {{and_(conds), cenv, cl.body}, st}
+      Enum.flat_map_reduce(spec.clauses, st, fn cl, st ->
+        {alts, st} = match_clause(cl.args, terms, cl.guards, %{}, st, cl.line)
+        {for({conds, cenv, why} <- alts, do: {and_(conds), cenv, cl.body, why}), st}
       end)
 
     covered = or_(Enum.map(arms, &elem(&1, 0)))
     st = goal(st, covered, "a clause of #{fa(spec)} matches (no FunctionClauseError)", spec.line)
 
     {res, st} =
-      arms(st, Enum.map(arms, fn {c, cenv, body} -> {c, &expr(body, cenv, &1)} end), spec.line)
+      arms(
+        st,
+        Enum.map(arms, fn {c, cenv, body, why} -> {c, &expr(body, cenv, &1), why} end),
+        spec.line
+      )
 
     {{res, covered}, st}
   end
@@ -222,18 +226,24 @@ defmodule Vex.Translator do
     base = st.path
 
     {results, st, _} =
-      Enum.reduce(arms, {[], st, []}, fn {c, fun}, {acc, st, negs} ->
+      Enum.reduce(arms, {[], st, []}, fn arm, {acc, st, negs} ->
+        {c, fun, why} =
+          case arm do
+            {c, fun} -> {c, fun, nil}
+            arm -> arm
+          end
+
         st1 = %{st | path: base ++ negs ++ [c]}
 
         {res, st1} =
-          if st.probe do
-            try do
-              fun.(st1)
-            catch
-              :vex_sort_unknown -> {:unknown, st1}
-            end
-          else
+          try do
             fun.(st1)
+          catch
+            :vex_sort_unknown when st.probe ->
+              {:unknown, st1}
+
+            {:vex_unsupported, reason, l} when why != nil ->
+              {:unknown, unreachable(st1, why, reason, l || line)}
           end
 
         {[{c, res} | acc], %{st1 | path: base}, negs ++ [neg(c)]}
@@ -241,7 +251,9 @@ defmodule Vex.Translator do
 
     case Enum.reject(results, &match?({_, :unknown}, &1)) do
       [] ->
-        throw(:vex_sort_unknown)
+        if st.probe,
+          do: throw(:vex_sort_unknown),
+          else: unsupported(line, "no branch has code that fits its types")
 
       known ->
         sort = Enum.reduce(known, :any, fn {_, {_, s}}, acc -> Sort.join(acc, s) end)
@@ -263,19 +275,41 @@ defmodule Vex.Translator do
     end
   end
 
+  # Returns `{[{conds, env}], st}`: one alternative per way the patterns can
+  # match (see `pattern/5`), each with the guard.
   defp match_clause(patterns, terms, guards, env, st, line) do
-    {conds, env, _bound} =
+    alts =
       patterns
       |> Enum.zip(terms)
-      |> Enum.reduce({[], env, []}, fn {p, t}, {cs, env, bound} ->
-        {c, env, bound} = pattern(p, t, env, bound, line)
-        {cs ++ c, env, bound}
+      |> Enum.reduce([{[], env, []}], fn {p, t}, alts ->
+        then_match(alts, &pattern(p, t, &1, &2, line))
       end)
 
-    {gterms, st} = Enum.map_reduce(guards, st, &guard(&1, env, &2))
-    gconds = if guards == [], do: [], else: [or_(gterms)]
-    env = if match?([_], guards), do: narrow(env, hd(guards)), else: env
-    {conds ++ gconds, env, st}
+    # When a pattern matches several union members, an alternative whose
+    # guard or body does not fit its types may be dropped, provided it can be
+    # proved unreachable. `why` says which pattern it came from.
+    why = if match?([_, _ | _], alts), do: "`#{Enum.map_join(patterns, ", ", &src/1)}`"
+
+    {alts, st} =
+      Enum.flat_map_reduce(alts, st, fn {conds, env, _bound}, st ->
+        try do
+          {gterms, st} = Enum.map_reduce(guards, st, &guard(&1, env, &2))
+          gconds = if guards == [], do: [], else: [or_(gterms)]
+          env = if match?([_], guards), do: narrow(env, hd(guards)), else: env
+          {[{conds ++ gconds, env, why}], st}
+        catch
+          {:vex_unsupported, reason, _} when why != nil ->
+            {[], unreachable(%{st | path: st.path ++ conds}, why, reason, line)}
+        end
+      end)
+
+    {alts, st}
+  end
+
+  defp unreachable(st, why, reason, line) do
+    path = st.path
+    st = goal(st, "false", "#{why} only matches values its code can handle (#{reason})", line)
+    %{st | path: path}
   end
 
   defp guard(g, env, st) do
@@ -286,56 +320,61 @@ defmodule Vex.Translator do
 
   # -- patterns ----------------------------------------------------------------
 
+  # Matches pattern `p` against the value `{term, sort}`. Returns a list of
+  # alternatives `{conds, env, bound}`. There is more than one only when `p`
+  # can match several members of a union and binds variables in them (say
+  # `{:ok, v}` against `{:ok, integer()} | {:error, atom()}`, where `v` has a
+  # different type in each); the alternatives exclude each other.
   defp pattern(n, val, env, bound, _line) when is_integer(n),
-    do: {[eq(val, {int_lit(n), :int})], env, bound}
+    do: [{[eq(val, {int_lit(n), :int})], env, bound}]
 
   defp pattern({:-, _, [n]}, val, env, bound, _line) when is_integer(n),
-    do: {[eq(val, {int_lit(-n), :int})], env, bound}
+    do: [{[eq(val, {int_lit(-n), :int})], env, bound}]
 
   defp pattern(b, val, env, bound, _line) when is_boolean(b),
-    do: {[eq(val, {Atom.to_string(b), :bool})], env, bound}
+    do: [{[eq(val, {Atom.to_string(b), :bool})], env, bound}]
 
   defp pattern({:^, meta, [{v, _, ctx}]}, val, env, bound, _line)
        when is_atom(v) and is_atom(ctx) do
     case Map.fetch(env, v) do
-      {:ok, pinned} -> {[eq(val, pinned)], env, bound}
+      {:ok, pinned} -> [{[eq(val, pinned)], env, bound}]
       :error -> unsupported(meta[:line], "unbound pinned variable `^#{v}`")
     end
   end
 
   defp pattern({v, _, ctx}, val, env, bound, _line) when is_atom(v) and is_atom(ctx) do
     cond do
-      String.starts_with?(Atom.to_string(v), "_") -> {[], env, bound}
-      v in bound -> {[eq(val, Map.fetch!(env, v))], env, bound}
-      true -> {[], Map.put(env, v, val), [v | bound]}
+      String.starts_with?(Atom.to_string(v), "_") -> [{[], env, bound}]
+      v in bound -> [{[eq(val, Map.fetch!(env, v))], env, bound}]
+      true -> [{[], Map.put(env, v, val), [v | bound]}]
     end
   end
 
   defp pattern(a, val, env, bound, _line) when is_atom(a),
-    do: {[eq(val, {Sort.atom_const(a), :atom})], env, bound}
+    do: [{[eq(val, {Sort.atom_const(a), :atom})], env, bound}]
 
-  # A structural pattern on a union: it applies to the members it can match.
+  # A structural pattern on a union applies to the members it can match.
   defp pattern(p, {t, {:union, ms} = u}, env, bound, line)
        when is_list(p) or
               (is_tuple(p) and
                  (tuple_size(p) == 2 or elem(p, 0) in [:{}, :%, :%{}, :.., :..//])) do
-    candidates =
+    alts =
       for m <- ms,
-          {cs, env2, bound2} = pattern(p, {"(#{Sort.union_sel(u, m)} #{t})", m}, env, bound, line),
+          {cs, env2, bound2} <-
+            pattern(p, {"(#{Sort.union_sel(u, m)} #{t})", m}, env, bound, line),
           "false" not in cs,
-          do: {Sort.is(Sort.union_ctor(u, m), t), cs, env2, bound2}
+          do: {[Sort.is(Sort.union_ctor(u, m), t) | cs], env2, bound2}
 
-    case candidates do
-      [] ->
-        {["false"], env, bound}
+    cond do
+      alts == [] ->
+        [{["false"], env, bound}]
 
-      [{is, cs, env2, bound2}] ->
-        {[is | cs], env2, bound2}
+      # Nothing bound: one alternative is enough.
+      Enum.all?(alts, fn {_, _, b} -> b == bound end) ->
+        [{[or_(for {cs, _, _} <- alts, do: and_(cs))], env, bound}]
 
-      many ->
-        if Enum.all?(many, fn {_, _, _, b} -> b == bound end),
-          do: {[or_(for {is, cs, _, _} <- many, do: and_([is | cs]))], env, bound},
-          else: unsupported(line, "pattern `#{src(p)}` can match values of several types")
+      true ->
+        alts
     end
   end
 
@@ -347,18 +386,19 @@ defmodule Vex.Translator do
   defp pattern(list, {t, s}, env, bound, line) when is_list(list) do
     case Sort.unify(s, {:list, :any}) do
       :error ->
-        {["false"], env, bound}
+        [{["false"], env, bound}]
 
       {:ok, {:list, e} = ls} ->
         case list do
           [] ->
-            {[is_nil(t, ls)], env, bound}
+            [{[is_nil(t, ls)], env, bound}]
 
           _ ->
             {h, rest} = uncons(list)
-            {c1, env, bound} = pattern(h, {"(lhd #{t})", e}, env, bound, line)
-            {c2, env, bound} = pattern(rest, {"(ltl #{t})", ls}, env, bound, line)
-            {[neg(is_nil(t, ls)) | c1 ++ c2], env, bound}
+
+            [{[neg(is_nil(t, ls))], env, bound}]
+            |> then_match(&pattern(h, {"(lhd #{t})", e}, &1, &2, line))
+            |> then_match(&pattern(rest, {"(ltl #{t})", ls}, &1, &2, line))
         end
     end
   end
@@ -366,21 +406,20 @@ defmodule Vex.Translator do
   defp pattern({op, _, args}, {t, s}, env, bound, line)
        when op in [:.., :..//] and length(args) in [2, 3] do
     if s == :range do
-      fields = Enum.zip(args, ["rfirst", "rlast", "rstep"])
-
-      Enum.reduce(fields, {[], env, bound}, fn {p, f}, {cs, env, bound} ->
-        {c, env, bound} = pattern(p, {"(#{f} #{t})", :int}, env, bound, line)
-        {cs ++ c, env, bound}
+      args
+      |> Enum.zip(["rfirst", "rlast", "rstep"])
+      |> Enum.reduce([{[], env, bound}], fn {p, f}, alts ->
+        then_match(alts, &pattern(p, {"(#{f} #{t})", :int}, &1, &2, line))
       end)
     else
-      {["false"], env, bound}
+      [{["false"], env, bound}]
     end
   end
 
   defp pattern({:%, _, [mod, {:%{}, _, kv}]}, {t, s}, env, bound, line) when is_atom(mod) do
     if s == struct_sort(mod) and mod != Range,
       do: field_patterns(mod, kv, t, env, bound, line),
-      else: {["false"], env, bound}
+      else: [{["false"], env, bound}]
   end
 
   # A map pattern `%{k: p}` on a struct.
@@ -388,12 +427,12 @@ defmodule Vex.Translator do
     do: field_patterns(mod, kv, t, env, bound, line)
 
   defp pattern({:%{}, _, kv}, _val, env, bound, _line) when is_list(kv),
-    do: {["false"], env, bound}
+    do: [{["false"], env, bound}]
 
   defp pattern({:=, _, [a, b]}, val, env, bound, line) do
-    {c1, env, bound} = pattern(a, val, env, bound, line)
-    {c2, env, bound} = pattern(b, val, env, bound, line)
-    {c1 ++ c2, env, bound}
+    [{[], env, bound}]
+    |> then_match(&pattern(a, val, &1, &2, line))
+    |> then_match(&pattern(b, val, &1, &2, line))
   end
 
   defp pattern(other, _val, _env, _bound, line),
@@ -404,14 +443,20 @@ defmodule Vex.Translator do
       {:tuple, ss} when length(ss) == length(elems) ->
         [elems, ss, 0..(length(ss) - 1)//1]
         |> Enum.zip()
-        |> Enum.reduce({[], env, bound}, fn {p, es, i}, {cs, env, bound} ->
-          {c, env, bound} = pattern(p, {"(#{Sort.tuple_sel(s, i)} #{t})", es}, env, bound, line)
-          {cs ++ c, env, bound}
+        |> Enum.reduce([{[], env, bound}], fn {p, es, i}, alts ->
+          then_match(alts, &pattern(p, {"(#{Sort.tuple_sel(s, i)} #{t})", es}, &1, &2, line))
         end)
 
       _ ->
-        {["false"], env, bound}
+        [{["false"], env, bound}]
     end
+  end
+
+  # Continues each alternative with `fun.(env, bound)`, joining conditions.
+  defp then_match(alts, fun) do
+    Enum.flat_map(alts, fn {cs, env, bound} ->
+      for {cs2, env2, bound2} <- fun.(env, bound), do: {cs ++ cs2, env2, bound2}
+    end)
   end
 
   # -- expressions -------------------------------------------------------------
@@ -734,20 +779,25 @@ defmodule Vex.Translator do
     {val, st} = expr(subject, env, st)
 
     {arms_, st} =
-      Enum.map_reduce(clauses, st, fn {:->, m, [[p], body]}, st ->
+      Enum.flat_map_reduce(clauses, st, fn {:->, m, [[p], body]}, st ->
         {pat, guards} =
           case p do
             {:when, _, [pat, g]} -> {pat, [g]}
             pat -> {pat, []}
           end
 
-        {conds, cenv, st} = match_clause([pat], [val], guards, env, st, m[:line])
-        {{and_(conds), cenv, body}, st}
+        {alts, st} = match_clause([pat], [val], guards, env, st, m[:line])
+        {for({conds, cenv, why} <- alts, do: {and_(conds), cenv, body, why}), st}
       end)
 
     covered = or_(Enum.map(arms_, &elem(&1, 0)))
     st = goal(st, covered, "a case clause matches (no CaseClauseError)", meta[:line])
-    arms(st, Enum.map(arms_, fn {c, cenv, b} -> {c, &expr(b, cenv, &1)} end), meta[:line])
+
+    arms(
+      st,
+      Enum.map(arms_, fn {c, cenv, b, why} -> {c, &expr(b, cenv, &1), why} end),
+      meta[:line]
+    )
   end
 
   defp expr({name, meta, ctx}, env, st) when is_atom(name) and is_atom(ctx) do
@@ -827,7 +877,14 @@ defmodule Vex.Translator do
   end
 
   defp bind(pat, val, env, st, line) do
-    {conds, env, _} = pattern(pat, val, env, [], line)
+    {conds, env, _} =
+      case pattern(pat, val, env, [], line) do
+        [alt] ->
+          alt
+
+        _ ->
+          unsupported(line, "`#{src(pat)} = ...` can match values of several types; use `case`")
+      end
 
     st =
       if conds == [],
@@ -883,11 +940,11 @@ defmodule Vex.Translator do
       |> Enum.zip(vals)
       |> Enum.with_index()
       |> Enum.reduce(st, fn {{{p, ps}, {t, _}}, i}, st ->
-        case Enum.at(ptypes, i) do
+        case if(i < length(ptypes), do: {:ok, Enum.at(ptypes, i)}) do
           nil ->
             st
 
-          type ->
+          {:ok, type} ->
             case Sort.type_pred(t, ps, type) do
               {"true", _} ->
                 st
@@ -1033,16 +1090,13 @@ defmodule Vex.Translator do
   defp field_patterns(mod, kv, t, env, bound, line) do
     {:ok, info} = Structs.info(mod)
 
-    Enum.reduce(kv, {[], env, bound}, fn {f, p}, {cs, env, bound} ->
+    Enum.reduce(kv, [{[], env, bound}], fn {f, p}, alts ->
       case List.keyfind(info.fields, f, 0) do
         {^f, fs} ->
-          {c, env, bound} =
-            pattern(p, {"(#{Structs.selector(mod, f)} #{t})", fs}, env, bound, line)
-
-          {cs ++ c, env, bound}
+          then_match(alts, &pattern(p, {"(#{Structs.selector(mod, f)} #{t})", fs}, &1, &2, line))
 
         nil ->
-          {["false" | cs], env, bound}
+          [{["false"], env, bound}]
       end
     end)
   end
@@ -1451,10 +1505,7 @@ defmodule Vex.Translator do
     vals
     |> Enum.with_index()
     |> Enum.flat_map(fn {{t, s}, i} ->
-      case Enum.at(types, i) do
-        nil -> []
-        type -> [elem(Sort.type_pred(t, s, type), 0)]
-      end
+      if i < length(types), do: [elem(Sort.type_pred(t, s, Enum.at(types, i)), 0)], else: []
     end)
     |> Enum.reject(&(&1 == "true"))
   end
@@ -1643,10 +1694,13 @@ defmodule Vex.Translator do
   defp uncons([{:|, _, [h, t]}]), do: {h, t}
   defp uncons([h | rest]), do: {h, rest}
 
-  defp spec_param(%{types: %{params: ps}}, i), do: ps |> Enum.at(i) |> Sort.from_type()
+  # A missing type is nil, which is also the typespec of the atom `nil`.
+  defp spec_param(%{types: %{params: ps}}, i) when is_list(ps) and i < length(ps),
+    do: ps |> Enum.at(i) |> Sort.from_type()
+
   defp spec_param(_, _), do: nil
 
-  defp spec_result(%{types: %{result: r}}),
+  defp spec_result(%{types: %{result: r}}) when r != nil,
     do: with(s when s != nil <- Sort.from_type(r), do: Sort.ground(s))
 
   defp spec_result(_), do: nil

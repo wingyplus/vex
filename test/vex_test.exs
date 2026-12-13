@@ -111,6 +111,19 @@ defmodule VexTest.Bad do
   # Breaks the precondition of a function in another module.
   def div_by_zero(a) when is_integer(a), do: Vex.Examples.safe_div(a, 0)
 
+  # `atom()` includes true and false.
+  ensures result == 0
+  @spec is_true(x :: atom()) :: integer()
+  def is_true(x), do: if(x == true, do: 1, else: 0)
+
+  # Nothing rules out `{:ok, :x}`, so `v + 1` may get an atom.
+  @spec untagged(r :: {atom(), integer()} | {atom(), atom()}) :: integer()
+  def untagged({:ok, v}), do: v + 1
+  def untagged(_), do: 0
+
+  # -1 is not a non_neg_integer().
+  def neg_succ(n) when is_integer(n), do: Vex.Examples.succ(-1) + n
+
   # `:of` is not in the @spec.
   @spec switch(integer()) :: :on | :off
   def switch(n), do: if(n > 0, do: :on, else: :of)
@@ -439,6 +452,14 @@ defmodule VexTest do
     end
 
     test "atoms, tuples and unions", %{bad: bad} do
+      assert [{"x", "true"}] = failed_goal(result(bad, :is_true, 1)).counterexample
+
+      assert failed_goal(result(bad, :untagged, 1)).desc =~
+               "`{:ok, v}` only matches values its code can handle"
+
+      assert failed_goal(result(bad, :neg_succ, 1)).desc ==
+               "argument `n` of Vex.Examples.succ/1 matches @spec `non_neg_integer()`"
+
       assert failed_goal(result(bad, :switch, 1)).desc ==
                "the result matches @spec `:on | :off`"
 

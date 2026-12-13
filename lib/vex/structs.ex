@@ -78,7 +78,8 @@ defmodule Vex.Structs do
 
   defp field_sorts(mod, {:%, _, [mod, {:%{}, _, kv}]}, names) do
     Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
-      sort = kv |> Keyword.get(name) |> Sort.from_type()
+      sort =
+        with {:ok, type} <- Keyword.fetch(kv, name), do: Sort.from_type(type), else: (_ -> nil)
 
       cond do
         sort == nil ->

@@ -230,4 +230,15 @@ defmodule Vex.Examples do
   ensures elem(result, 0) == elem(p, 1) and elem(result, 1) == elem(p, 0)
   @spec swap(p :: {integer(), integer()}) :: {integer(), integer()}
   def swap({a, b}), do: {b, a}
+
+  # `{:ok, v}` could match either tuple type; the @spec's tags rule out
+  # `{:ok, atom}`, so `v` is an integer.
+  ensures result >= 0
+  @spec value_or_zero(r :: {:ok, non_neg_integer()} | {:error, atom()}) :: non_neg_integer()
+  def value_or_zero({:ok, v}), do: v + 0
+  def value_or_zero({:error, _reason}), do: 0
+
+  # `pos_integer()` is checked of the result and assumed of the argument.
+  @spec succ(n :: non_neg_integer()) :: pos_integer()
+  def succ(n), do: n + 1
 end
