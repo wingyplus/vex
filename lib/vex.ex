@@ -117,6 +117,27 @@ defmodule Vex do
   A failed goal on a list gives the counterexample as an Elixir list, such
   as `xs = [3, 7]`.
 
+  ### Every element: `Enum.all?/2` and `Enum.any?/2`
+
+      ensures Enum.all?(result, fn x -> x >= 0 end)
+      @spec abs_all(xs :: [integer()]) :: [integer()]
+      def abs_all([]), do: []
+      def abs_all([h | t]), do: [abs(h) | abs_all(t)]
+
+      requires Enum.all?(xs, fn x -> x <= limit end)
+      ensures Enum.all?(result, &(&1 <= limit + 1))
+      @spec bump_all(xs :: [integer()], limit :: integer()) :: [integer()]
+      def bump_all([], _limit), do: []
+      def bump_all([h | t], limit), do: [h + 1 | bump_all(t, limit)]
+
+  The function must be `fn x -> ... end` or `&(...&1...)` with one plain
+  argument. It may use variables from outside (like `limit`), and its body may
+  only use operations that cannot raise and no calls. Each such function
+  becomes a recursive SMT predicate; the same function written twice is one
+  predicate. Vex also asserts `all?(a ++ b) == (all?(a) and all?(b))` (and the
+  same with `or` for `any?`). `Enum.member?/2` and `Enum.count/1` mean `in`
+  and `length/1`.
+
   ## Ranges
 
       requires lo <= hi
@@ -208,8 +229,9 @@ defmodule Vex do
       too), and direct recursion.
 
   Everything else is **skipped**, with the reason reported. That includes
-  calls to modules that don't use Vex (such as `Enum`; `Range.size/1` is
-  the exception), floats,
+  calls to modules that don't use Vex (such as most of `Enum`; the
+  exceptions are `Enum.all?/2`, `Enum.any?/2`, `Enum.member?/2`,
+  `Enum.count/1` and `Range.size/1`), floats,
   maps, tuples, improper or mixed-type lists, anonymous
   functions, mutual recursion (also across modules), `try`/`rescue`, processes, and calls to skipped
   functions. Skipped does not mean failed, but by default `mix vex.verify`

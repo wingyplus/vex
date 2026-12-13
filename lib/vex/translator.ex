@@ -40,6 +40,8 @@ defmodule Vex.Translator do
               probe: false,
               calls: MapSet.new(),
               funs: MapSet.new(),
+              preds: [],
+              pred_names: %{},
               structs: MapSet.new(),
               apps: %{},
               facts: MapSet.new()
@@ -162,6 +164,7 @@ defmodule Vex.Translator do
       result_sort: sort,
       decls: Enum.reverse(st.decls),
       funs: st.funs,
+      preds: Enum.reverse(st.preds),
       structs: struct_decls(st),
       facts: st.facts,
       goals: goals,
@@ -658,6 +661,20 @@ defmodule Vex.Translator do
   defp expr({f, meta, args}, env, st) when is_atom(f) and is_list(args),
     do: call({st.spec.module, f, length(args)}, "#{f}/#{length(args)}", meta, args, env, st)
 
+  # Enum.all?/2 and Enum.any?/2 on a list with an anonymous function.
+  defp expr({{:., _, [Enum, op]}, meta, [list, fun]} = ast, env, st) when op in [:all?, :any?] do
+    {{tl, sl}, st} = list!(list, env, st)
+    s = Sort.ground(sl)
+    {pred, st} = predicate(op, fun, s, env, st, meta[:line], ast)
+    pred_term(st, pred, Sort.cast(tl, sl, s))
+  end
+
+  defp expr({{:., _, [Enum, :member?]}, meta, [list, x]}, env, st),
+    do: expr({:in, meta, [x, list]}, env, st)
+
+  defp expr({{:., _, [Enum, :count]}, meta, [list]}, env, st),
+    do: expr({:length, meta, [list]}, env, st)
+
   # A call to a function of another module that uses Vex.
   defp expr({{:., _, [mod, f]}, meta, args} = ast, env, st)
        when is_atom(mod) and is_atom(f) and is_list(args) do
@@ -736,7 +753,7 @@ defmodule Vex.Translator do
   defp call(key, name, meta, args, env, st) do
     line = meta[:line]
 
-    if st.mode in [:contract, :callsite, :guard] do
+    if st.mode in [:contract, :callsite, :guard, :lambda] do
       unsupported(line, "calls to #{name} are not allowed in contracts or guards")
     end
 
@@ -1078,6 +1095,9 @@ defmodule Vex.Translator do
       :guard ->
         unsupported(line, "partial operation in a guard: #{desc}")
 
+      :lambda ->
+        unsupported(line, "partial operation in an anonymous function: #{desc}")
+
       :callsite ->
         st
 
@@ -1141,6 +1161,9 @@ defmodule Vex.Translator do
   end
 
   defp use_fun(st, kind, sort), do: %{st | funs: MapSet.put(st.funs, {kind, sort})}
+  # Facts are about ground terms. Inside an anonymous function the terms
+  # mention its bound parameter, so no fact can be stated there.
+  defp fact(%{mode: :lambda} = st, _f), do: st
   defp fact(st, f), do: %{st | facts: MapSet.put(st.facts, f)}
 
   # `length(t)`, together with the fact that it is non-negative.
@@ -1187,6 +1210,114 @@ defmodule Vex.Translator do
   # Values that are ranges always have a non-zero step.
   defp well_formed(st, t, :range), do: fact(st, "(not (= (rstep #{t}) 0))")
   defp well_formed(st, _t, _sort), do: st
+
+  # Turns `fn x -> body end` (or `&(...&1...)`) into a recursive SMT predicate
+  # over a list: `all?` (every element satisfies the body) or `any?`. Variables
+  # the body uses from outside become extra arguments. Returns the predicate
+  # `%{name, op, captured: [terms]}`.
+  defp predicate(op, fun, {:list, elem} = list_sort, env, st, line, ast) do
+    {param, body} = lambda!(fun, line, ast)
+
+    captured =
+      body
+      |> Macro.prewalk([], fn
+        {v, _, ctx} = n, acc when is_atom(v) and is_atom(ctx) and v != param ->
+          {n, if(Map.has_key?(env, v), do: [v | acc], else: acc)}
+
+        n, acc ->
+          {n, acc}
+      end)
+      |> elem(1)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    lenv =
+      captured
+      |> Enum.with_index()
+      |> Map.new(fn {v, i} -> {v, {"|c_#{i}|", elem(env[v], 1)}} end)
+      |> Map.put(param, {"|e|", elem})
+
+    {mode, path} = {st.mode, st.path}
+    {{p, _}, st} = bool!(body, lenv, %{st | mode: :lambda, path: []})
+    st = %{st | mode: mode, path: path}
+
+    l = Sort.smt(list_sort)
+
+    params =
+      Enum.map_join(captured, "", fn v ->
+        {c, sort} = lenv[v]
+        " (#{c} #{Sort.smt(sort)})"
+      end)
+
+    args = Enum.map_join(captured, "", &" #{elem(lenv[&1], 0)}")
+    {empty, join} = if op == :all?, do: {"true", "and"}, else: {"false", "or"}
+    captured_terms = Enum.map(captured, &elem(env[&1], 0))
+
+    # The same function written twice (say in a callee's `ensures` and in the
+    # caller's) must be the same predicate: Z3 cannot prove two recursive
+    # definitions equal without induction.
+    key = {op, l, params, p}
+
+    case st.pred_names do
+      %{^key => name} ->
+        {%{name: name, op: op, captured: captured_terms}, st}
+
+      _ ->
+        name = "|#{op}_#{map_size(st.pred_names)}|"
+
+        definition =
+          "(define-fun-rec #{name} ((|xs| #{l})#{params}) Bool " <>
+            "(ite (= |xs| (as lnil #{l})) #{empty} " <>
+            "(#{join} (let ((|e| (lhd |xs|))) #{p}) (#{name} (ltl |xs|)#{args}))))\n"
+
+        st = %{st | preds: [definition | st.preds], pred_names: Map.put(st.pred_names, key, name)}
+        {%{name: name, op: op, captured: captured_terms}, st}
+    end
+  end
+
+  # `pred(l)`; over an `a ++ b` built by this translation, also assert
+  # `all?(a ++ b) == (all?(a) and all?(b))` (`or` for any?), recursively.
+  defp pred_term(st, pred, l) do
+    term = "(#{pred.name} #{l}#{Enum.map_join(pred.captured, "", &" #{&1}")})"
+
+    case Map.fetch(st.apps, l) do
+      {:ok, {a, b}} ->
+        {{ta, _}, st} = pred_term(st, pred, a)
+        {{tb, _}, st} = pred_term(st, pred, b)
+        join = if pred.op == :all?, do: "and", else: "or"
+        {{term, :bool}, fact(st, "(= #{term} (#{join} #{ta} #{tb}))")}
+
+      :error ->
+        {{term, :bool}, st}
+    end
+  end
+
+  defp lambda!({:fn, _, [{:->, _, [[{v, _, ctx}], body]}]}, _line, _ast)
+       when is_atom(v) and is_atom(ctx),
+       do: {v, body}
+
+  defp lambda!({:&, _, [body]}, line, ast) when not is_integer(body) do
+    body =
+      Macro.prewalk(body, fn
+        {:&, _, [1]} ->
+          {:__vex_arg__, [], nil}
+
+        {:&, _, [n]} when is_integer(n) ->
+          unsupported(line, "`&#{n}` in `#{src(ast)}`: the function takes one argument")
+
+        other ->
+          other
+      end)
+
+    {:__vex_arg__, body}
+  end
+
+  defp lambda!(_fun, line, ast),
+    do:
+      unsupported(
+        line,
+        "`#{src(ast)}` needs `fn x -> ... end` or `&(...)` with one plain argument"
+      )
 
   # `x in l`. When `l` is an `a ++ b` built by this translation, also assert
   # `x in a ++ b == (x in a or x in b)`, recursively.

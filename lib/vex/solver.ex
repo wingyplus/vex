@@ -34,7 +34,7 @@ defmodule Vex.Solver do
       end
 
     structs = Enum.map_join(tr.structs, "", &Structs.declaration/1)
-    defs = Enum.map_join(tr.funs, "", &Translator.fun_def/1)
+    defs = Enum.map_join(tr.funs, "", &Translator.fun_def/1) <> Enum.join(tr.preds)
     facts = Enum.map_join(tr.facts, "\n", &"(assert #{&1})")
 
     # Any list element type still unknown at this point is unconstrained, so

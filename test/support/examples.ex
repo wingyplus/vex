@@ -92,6 +92,35 @@ defmodule Vex.Examples do
   def rank(x) when x in 4..10, do: 3
   def rank(_), do: 1
 
+  # Contracts about every element, with Enum.all?/2 and Enum.any?/2.
+  ensures Enum.all?(result, fn x -> x >= 0 end)
+  @spec abs_all(xs :: [integer()]) :: [integer()]
+  def abs_all([]), do: []
+  def abs_all([h | t]), do: [abs(h) | abs_all(t)]
+
+  requires Enum.all?(xs, &(&1 > 0))
+  ensures result >= length(xs)
+  @spec sum_positive(xs :: [integer()]) :: integer()
+  def sum_positive([]), do: 0
+  def sum_positive([h | t]), do: h + sum_positive(t)
+
+  # `limit` is captured by the anonymous functions.
+  requires Enum.all?(xs, fn x -> x <= limit end)
+  ensures Enum.all?(result, fn x -> x <= limit + 1 end)
+  @spec bump_all(xs :: [integer()], limit :: integer()) :: [integer()]
+  def bump_all([], _limit), do: []
+  def bump_all([h | t], limit), do: [h + 1 | bump_all(t, limit)]
+
+  requires Enum.any?(xs, fn x -> x == 0 end)
+  @spec first_of_some(xs :: [integer()]) :: integer()
+  def first_of_some(xs), do: hd(xs)
+
+  # all? over ++ splits into both sides.
+  requires Enum.all?(xs, &(&1 >= 0)) and Enum.all?(ys, &(&1 >= 0))
+  ensures Enum.all?(result, &(&1 >= 0))
+  @spec join_nonneg(xs :: [integer()], ys :: [integer()]) :: [integer()]
+  def join_nonneg(xs, ys), do: xs ++ ys
+
   # -- ranges ------------------------------------------------------------------
 
   requires lo <= hi

@@ -102,6 +102,12 @@ defmodule VexTest.Bad do
   @spec bump_x(p :: Vex.Examples.Point.t(), dx :: integer()) :: Vex.Examples.Point.t()
   def bump_x(p, dx), do: %{p | x: p.x + dx}
 
+  # abs/1 can return 0.
+  ensures Enum.all?(result, &(&1 > 0))
+  @spec abs_pos(xs :: [integer()]) :: [integer()]
+  def abs_pos([]), do: []
+  def abs_pos([h | t]), do: [abs(h) | abs_pos(t)]
+
   # Breaks the precondition of a function in another module.
   def div_by_zero(a) when is_integer(a), do: Vex.Examples.safe_div(a, 0)
 
@@ -236,6 +242,12 @@ defmodule VexTest.Skips do
   def untyped_a(s), do: s.a
 
   def a_map(n) when is_integer(n), do: %{a: n}
+
+  @spec divides_all(xs :: [integer()]) :: boolean()
+  def divides_all(xs), do: Enum.all?(xs, fn x -> div(10, x) > 0 end)
+
+  @spec two_args(xs :: [integer()]) :: boolean()
+  def two_args(xs), do: Enum.all?(xs, fn {a, _} -> a > 0 end)
 
   # The element type is unknown: bump([true]) would raise.
   def bump(xs) when is_list(xs) do
@@ -386,6 +398,12 @@ defmodule VexTest do
       refute Enum.any?(results, &(&1.name == :__struct__))
     end
 
+    test "Enum.all? contracts", %{bad: bad} do
+      [{"xs", xs}] = failed_goal(result(bad, :abs_pos, 1)).counterexample
+      {list, []} = Code.eval_string(xs)
+      assert 0 in list
+    end
+
     test "calls to other modules", %{bad: bad} do
       r = result(bad, :div_by_zero, 1)
       assert failed_goal(r).desc == "precondition of Vex.Examples.safe_div/2: b != 0"
@@ -421,6 +439,11 @@ defmodule VexTest do
                "cannot read the field types of %VexTest.Untyped{}"
 
       assert result(results, :a_map, 1).reason =~ "maps are not supported"
+
+      assert result(results, :divides_all, 1).reason =~
+               "partial operation in an anonymous function"
+
+      assert result(results, :two_args, 1).reason =~ "needs `fn x -> ... end`"
       assert result(results, :bump, 1).reason =~ "cannot infer the element type of parameter `xs`"
       assert Vex.Report.exit_code(results) == 3
     end
@@ -443,6 +466,8 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.count_range(3..7//1) == 5
     assert Vex.Examples.clamp_in(50, 0, 10) == 10
     assert Vex.Examples.box(5, 2) == %Vex.Examples.Box{lo: 2, hi: 5}
+    assert Vex.Examples.bump_all([1, 2], 2) == [2, 3]
+    assert_raise Vex.ContractError, fn -> Vex.Examples.sum_positive([1, 0]) end
     assert Vex.Examples.Point.move_x(%Vex.Examples.Point{x: 1, y: 2}, 3).x == 4
     assert_raise Vex.ContractError, fn -> Vex.Examples.count_range(1..5//2) end
     assert_raise Vex.ContractError, fn -> Vex.Examples.first([]) end
