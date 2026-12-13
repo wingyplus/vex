@@ -55,6 +55,27 @@ requires xs != []
 def first(xs), do: hd(xs)
 ```
 
+`++` and `in` work in code and contracts:
+
+```elixir
+ensures length(result) == length(xs) + length(ys)
+@spec concat(xs :: [integer()], ys :: [integer()]) :: [integer()]
+def concat(xs, ys), do: xs ++ ys
+
+decreases length(xs)
+ensures result == (x in xs)
+@spec member?(x :: integer(), xs :: [integer()]) :: boolean()
+def member?(_x, []), do: false
+def member?(x, [h | t]), do: h == x or member?(x, t)
+```
+
+`length/1`, `++` and `in` are recursive SMT functions. Z3 can't prove
+general facts about them by induction. For each term the translation creates,
+Vex therefore also asserts `length(l) >= 0`,
+`length(a ++ b) == length(a) + length(b)` and
+`x in a ++ b == (x in a or x in b)`. Other list properties that need induction,
+such as `x in reverse(xs)`, may come back `unknown`.
+
 Named `@spec` arguments (`xs :: [integer()]`) give contracts a parameter
 name when every clause uses a pattern. A failed goal on a list gives the
 counterexample as an Elixir list, e.g. `xs = [3, 7]`.
@@ -118,7 +139,8 @@ its result.
 - Expressions: `+ - *`, `div`, `rem` (truncating, BEAM semantics), `abs`, `max`, `min`,
   comparisons, `and/or/not/&&/||/!`, `is_integer/is_boolean/is_number/is_list`.
 - Lists: `[]`, `[a, b]`, `[h | t]`, `length/1`, `hd/1`, `tl/1` (both must get
-  a non-empty list), and `==` between lists.
+  a non-empty list), `++`, `x in list`, `x in lo..hi` (in bodies, contracts
+  and guards), and `==` between lists.
 - Control: multi-clause functions with guards, `if`/`unless` (with `else`),
   `cond`, `case` (literal, variable, pin and list patterns, guards),
   `x = expr` bindings, `|>`.
@@ -126,7 +148,7 @@ its result.
   direct recursion.
 
 Everything else is **skipped**, with the reason reported. That includes remote
-calls (including `Enum`), floats, `++`, `in`, maps/tuples/structs,
+calls (including `Enum`), floats, maps/tuples/structs, stepped ranges,
 improper or mixed-type lists, anonymous functions, mutual
 recursion, `try`/`rescue`, processes, and calls to skipped functions. Skipped
 does not mean failed, but by default `mix vex.verify` exits with 3 when

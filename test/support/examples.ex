@@ -67,6 +67,29 @@ defmodule Vex.Examples do
   def reverse([], acc), do: acc
   def reverse([h | t], acc), do: reverse(t, [h | acc])
 
+  ensures length(result) == length(xs) + length(ys)
+  @spec concat(xs :: [integer()], ys :: [integer()]) :: [integer()]
+  def concat(xs, ys), do: xs ++ ys
+
+  ensures length(result) == length(xs)
+  @spec naive_reverse(xs :: [integer()]) :: [integer()]
+  def naive_reverse([]), do: []
+  def naive_reverse([h | t]), do: naive_reverse(t) ++ [h]
+
+  # The default measure would be `x`, which never changes.
+  decreases length(xs)
+  ensures result == x in xs
+  @spec member?(x :: integer(), xs :: [integer()]) :: boolean()
+  def member?(_x, []), do: false
+  def member?(x, [h | t]), do: h == x or member?(x, t)
+
+  # `in` in guards, with a list and with a range.
+  ensures result >= 1 and result <= 3
+  @spec rank(x :: integer()) :: integer()
+  def rank(x) when x in [1, 2, 3], do: x
+  def rank(x) when x in 4..10, do: 3
+  def rank(_), do: 1
+
   # Uses `fact/1`'s contract without looking at its body.
   requires n >= 0
   ensures result >= 2

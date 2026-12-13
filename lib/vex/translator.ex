@@ -9,11 +9,13 @@ defmodule Vex.Translator do
   #   * Parameter types come from `@spec`, `is_integer/1` / `is_boolean/1` /
   #     `is_list/1` guards, and literal and list patterns. They are assumptions:
   #     the function is proved for inputs of those types.
-  #   * `length/1` is a recursive SMT function per list sort. Z3 cannot prove
-  #     `length(l) >= 0` for all `l` (that needs induction), so that fact is
-  #     asserted for each `length` term the translation creates. Quantified
-  #     axioms would do the same, but they make Z3 answer `unknown` instead of
-  #     giving a counterexample.
+  #   * `length/1`, `++` and `in` are recursive SMT functions per list sort.
+  #     Z3 cannot prove facts like `length(l) >= 0` or
+  #     `length(a ++ b) == length(a) + length(b)` or
+  #     `x in a ++ b == (x in a or x in b)` for all lists (that needs
+  #     induction), so they are asserted for each term the translation
+  #     creates. Quantified axioms would do the same, but they make Z3 answer
+  #     `unknown` instead of giving a counterexample.
   #   * Calls are modular: a callee's `requires` become goals at the call site,
   #     and its `ensures` become assumptions about a fresh result constant.
   #   * Self-calls also get a termination goal on the measure.
@@ -35,8 +37,9 @@ defmodule Vex.Translator do
               mode: :body,
               probe: false,
               calls: MapSet.new(),
-              lens: MapSet.new(),
-              len_facts: MapSet.new()
+              funs: MapSet.new(),
+              apps: %{},
+              facts: MapSet.new()
   end
 
   alias State, as: St
@@ -52,12 +55,25 @@ defmodule Vex.Translator do
   @doc "SMT-LIB list datatype and Elixir's truncating `div/2` and `rem/2`."
   def prelude, do: @prelude
 
-  def len_fn(list_sort), do: "|len #{Sort.smt(list_sort)}|"
+  def fun_name(kind, list_sort), do: "|#{kind} #{Sort.smt(list_sort)}|"
 
-  @doc "Recursive definition of `length/1` on one list sort."
-  def len_def(sort) do
-    {len, l} = {len_fn(sort), Sort.smt(sort)}
-    "(define-fun-rec #{len} ((x #{l})) Int (ite (= x (as lnil #{l})) 0 (+ 1 (#{len} (ltl x)))))\n"
+  @doc "Recursive definition of `length/1` (`:len`), `++` (`:app`) or `in` (`:mem`) on one list sort."
+  def fun_def({kind, {:list, elem} = sort}) do
+    {f, l, e} = {fun_name(kind, sort), Sort.smt(sort), Sort.smt(elem)}
+    empty = "(= x (as lnil #{l}))"
+
+    case kind do
+      :len ->
+        "(define-fun-rec #{f} ((x #{l})) Int (ite #{empty} 0 (+ 1 (#{f} (ltl x)))))\n"
+
+      :app ->
+        "(define-fun-rec #{f} ((x #{l}) (y #{l})) #{l} " <>
+          "(ite #{empty} y (lcons (lhd x) (#{f} (ltl x) y))))\n"
+
+      :mem ->
+        "(define-fun-rec #{f} ((v #{e}) (x #{l})) Bool " <>
+          "(ite #{empty} false (or (= (lhd x) v) (#{f} v (ltl x)))))\n"
+    end
   end
 
   def param_const(name), do: "|p_#{name}|"
@@ -137,8 +153,8 @@ defmodule Vex.Translator do
       params: params,
       result_sort: sort,
       decls: Enum.reverse(st.decls),
-      lens: st.lens,
-      len_facts: st.len_facts,
+      funs: st.funs,
+      facts: st.facts,
       goals: goals,
       calls: MapSet.delete(st.calls, st.key)
     }
@@ -326,15 +342,55 @@ defmodule Vex.Translator do
   defp expr({:length, _, [l]}, env, st) do
     {{t, s}, st} = list!(l, env, st)
     g = Sort.ground(s)
-    term = "(#{len_fn(g)} #{Sort.cast(t, s, g)})"
-
-    st = %{
-      st
-      | lens: MapSet.put(st.lens, g),
-        len_facts: MapSet.put(st.len_facts, "(>= #{term} 0)")
-    }
-
+    {term, st} = len_term(st, Sort.cast(t, s, g), g)
     {{term, :int}, st}
+  end
+
+  defp expr({:++, meta, [a, b]} = ast, env, st) do
+    {{ta, sa}, st} = list!(a, env, st)
+    {{tb, sb}, st} = list!(b, env, st)
+
+    s =
+      case Sort.unify(sa, sb) do
+        {:ok, s} -> Sort.ground(s)
+        :error -> unsupported(meta[:line], "`#{src(ast)}` joins lists of different types")
+      end
+
+    {ta, tb} = {Sort.cast(ta, sa, s), Sort.cast(tb, sb, s)}
+    term = "(#{fun_name(:app, s)} #{ta} #{tb})"
+    st = use_fun(st, :app, s)
+    {la, st} = len_term(st, ta, s)
+    {lb, st} = len_term(st, tb, s)
+    {lr, st} = len_term(st, term, s)
+    st = %{st | apps: Map.put(st.apps, term, {ta, tb})}
+    {{term, s}, fact(st, "(= #{lr} (+ #{la} #{lb}))")}
+  end
+
+  # `x in lo..hi`. A literal range with lo > hi counts down, so take both orders.
+  defp expr({:in, _, [x, {:.., _, [lo, hi]}]}, env, st) do
+    {{tx, _}, st} = int!(x, env, st)
+    {{tlo, _}, st} = int!(lo, env, st)
+    {{thi, _}, st} = int!(hi, env, st)
+
+    term =
+      "(or (and (<= #{tlo} #{tx}) (<= #{tx} #{thi})) (and (<= #{thi} #{tx}) (<= #{tx} #{tlo})))"
+
+    {{term, :bool}, st}
+  end
+
+  defp expr({:in, meta, [x, l]} = ast, env, st) do
+    {{tx, sx}, st} = expr(x, env, st)
+    {{tl, {:list, e} = sl}, st} = list!(l, env, st)
+
+    {:list, ge} =
+      s =
+      case Sort.unify(sx, e) do
+        {:ok, u} -> Sort.ground({:list, u})
+        :error -> unsupported(meta[:line], "`#{src(ast)}` compares values of different types")
+      end
+
+    {term, st} = mem_term(st, Sort.cast(tx, sx, ge), Sort.cast(tl, sl, s), s)
+    {{term, :bool}, st}
   end
 
   defp expr({:__vex_unsupported_body__, keys}, _env, st),
@@ -826,6 +882,32 @@ defmodule Vex.Translator do
     case Sort.unify(s1, s2) do
       {:ok, s} -> "(= #{Sort.cast(t1, s1, s)} #{Sort.cast(t2, s2, s)})"
       :error -> "false"
+    end
+  end
+
+  defp use_fun(st, kind, sort), do: %{st | funs: MapSet.put(st.funs, {kind, sort})}
+  defp fact(st, f), do: %{st | facts: MapSet.put(st.facts, f)}
+
+  # `length(t)`, together with the fact that it is non-negative.
+  defp len_term(st, t, sort) do
+    term = "(#{fun_name(:len, sort)} #{t})"
+    {term, st |> use_fun(:len, sort) |> fact("(>= #{term} 0)")}
+  end
+
+  # `x in l`. When `l` is an `a ++ b` built by this translation, also assert
+  # `x in a ++ b == (x in a or x in b)`, recursively.
+  defp mem_term(st, x, l, sort) do
+    term = "(#{fun_name(:mem, sort)} #{x} #{l})"
+    st = use_fun(st, :mem, sort)
+
+    case Map.fetch(st.apps, l) do
+      {:ok, {a, b}} ->
+        {ma, st} = mem_term(st, x, a, sort)
+        {mb, st} = mem_term(st, x, b, sort)
+        {term, fact(st, "(= #{term} (or #{ma} #{mb}))")}
+
+      :error ->
+        {term, st}
     end
   end
 

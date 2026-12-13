@@ -46,6 +46,16 @@ defmodule VexTest.Bad do
   def grow([]), do: 0
   def grow(xs), do: grow([1 | xs])
 
+  # Forgets ys.
+  ensures length(result) == length(xs)
+  @spec bad_concat(xs :: [integer()], ys :: [integer()]) :: [integer()]
+  def bad_concat(xs, ys), do: xs ++ ys
+
+  # x not in xs says nothing about whether xs is empty.
+  requires x not in xs
+  @spec bad_first(x :: integer(), xs :: [integer()]) :: integer()
+  def bad_first(x, xs), do: hd(xs) + x
+
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
   ensures result * b <= a
@@ -111,6 +121,22 @@ defmodule VexTest.Lists do
   @spec total([integer()]) :: integer()
   def total([]), do: 0
   def total([h | t]), do: h + total(t)
+
+  # Membership implies non-empty.
+  requires x in xs
+  @spec first_of(x :: integer(), xs :: [integer()]) :: integer()
+  def first_of(x, xs), do: hd(xs) + x
+
+  # A non-empty prefix makes the result non-empty.
+  requires xs != []
+  ensures result == hd(xs)
+  @spec head_of_concat(xs :: [integer()], ys :: [integer()]) :: integer()
+  def head_of_concat(xs, ys), do: hd(xs ++ ys)
+
+  # ++ and in on nested lists.
+  ensures [] in result
+  @spec with_empty(rows :: [[integer()]]) :: [[integer()]]
+  def with_empty(rows), do: rows ++ [[]]
 
   # Passes list literals to another function.
   @spec twice(a :: integer()) :: integer()
@@ -246,6 +272,15 @@ defmodule VexTest do
       assert failed_goal(result(bad, :grow, 1)).desc =~ "termination: `length(xs)`"
     end
 
+    test "++ and in", %{bad: bad} do
+      [{"xs", xs}, {"ys", ys}] = failed_goal(result(bad, :bad_concat, 2)).counterexample
+      assert ys != "[]", "xs = #{xs}"
+
+      goal = failed_goal(result(bad, :bad_first, 2))
+      assert goal.desc =~ "hd/1 gets a non-empty list"
+      assert {"xs", "[]"} in goal.counterexample
+    end
+
     test "exit code is 1 on failure", %{bad: bad} do
       assert Vex.Report.exit_code(bad) == 1
     end
@@ -274,6 +309,9 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.gcd(12, 18) == 6
     assert Vex.Examples.sum([1, 2, 3]) == 6
     assert Vex.Examples.reverse([1, 2, 3], []) == [3, 2, 1]
+    assert Vex.Examples.naive_reverse([1, 2, 3]) == [3, 2, 1]
+    assert Vex.Examples.member?(2, [1, 2]) and not Vex.Examples.member?(5, [1, 2])
+    assert Enum.map([2, 7, 42], &Vex.Examples.rank/1) == [2, 3, 1]
     assert_raise Vex.ContractError, fn -> Vex.Examples.first([]) end
   end
 

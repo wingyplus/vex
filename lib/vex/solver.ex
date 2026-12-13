@@ -33,8 +33,8 @@ defmodule Vex.Solver do
           "(assert #{goal.cond})\n(check-sat)\n"
       end
 
-    lens = Enum.map_join(tr.lens, "", &Translator.len_def/1)
-    len_facts = Enum.map_join(tr.len_facts, "\n", &"(assert #{&1})")
+    defs = Enum.map_join(tr.funs, "", &Translator.fun_def/1)
+    facts = Enum.map_join(tr.facts, "\n", &"(assert #{&1})")
 
     # Any list element type still unknown at this point is unconstrained, so
     # grounding it to Int does not change the meaning of the query.
@@ -42,9 +42,9 @@ defmodule Vex.Solver do
     ; #{String.replace(goal.desc, "\n", " ")}
     (set-option :produce-models true)
     #{Translator.prelude()}
-    #{lens}
+    #{defs}
     #{decls}
-    #{len_facts}
+    #{facts}
     #{assumptions}
     #{path}
     #{query}\
