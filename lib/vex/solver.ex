@@ -33,7 +33,13 @@ defmodule Vex.Solver do
           "(assert #{goal.cond})\n(check-sat)\n"
       end
 
-    structs = Enum.map_join(tr.structs, "", &Structs.declaration/1)
+    datatypes =
+      Sort.atom_declaration(tr.atoms) <>
+        Enum.map_join(tr.datatypes, "", fn
+          {:struct, info} -> Structs.declaration(info)
+          {:sort, sort} -> Sort.declaration(sort)
+        end)
+
     defs = Enum.map_join(tr.funs, "", &Translator.fun_def/1) <> Enum.join(tr.preds)
     facts = Enum.map_join(tr.facts, "\n", &"(assert #{&1})")
 
@@ -43,7 +49,7 @@ defmodule Vex.Solver do
     ; #{String.replace(goal.desc, "\n", " ")}
     (set-option :produce-models true)
     #{Translator.prelude()}
-    #{structs}
+    #{datatypes}
     #{defs}
     #{decls}
     #{facts}
@@ -68,7 +74,7 @@ defmodule Vex.Solver do
 
       case String.split(out, "\n", parts: 2) do
         ["unsat" | _] -> :unsat
-        ["sat", rest] -> {:sat, parse_values(rest, opts[:structs] || [])}
+        ["sat", rest] -> {:sat, parse_values(rest, opts[:ctors] || %{})}
         ["sat"] -> {:sat, []}
         [line | _] when line in ["unknown", "timeout"] -> :unknown
         _ -> {:error, String.trim(out)}
@@ -84,14 +90,30 @@ defmodule Vex.Solver do
         message: "z3 not found: install it, put it on PATH, set Z3_EXE, or pass --solver"
   end
 
-  # Parses `((|p_x| 3) (|p_xs| (lcons 1 lnil)))` into [{"x", "3"}, {"xs", "[1]"}].
-  defp parse_values(out, structs) do
-    # Z3 prints symbols without the |...| quotes when it can, so drop them.
-    ctors =
-      Map.new(structs, fn info ->
-        {String.trim(Structs.ctor(info.module), "|"), {info.module, Keyword.keys(info.fields)}}
-      end)
+  @doc """
+  Maps the constructor names of a translation's datatypes (without |quotes|:
+  Z3 prints symbols without them when it can) to what they build.
+  """
+  def ctors(tr) do
+    unquote = &String.trim(&1, "|")
 
+    Enum.flat_map(tr.datatypes, fn
+      {:struct, info} ->
+        [{unquote.(Structs.ctor(info.module)), {:struct, info.module, Keyword.keys(info.fields)}}]
+
+      {:sort, {:tuple, _} = t} ->
+        [{unquote.(Sort.tuple_ctor(t)), :tuple}]
+
+      {:sort, {:union, ms} = u} ->
+        Enum.map(ms, &{unquote.(Sort.union_ctor(u, &1)), :inject})
+    end)
+    |> Kernel.++(Enum.map(tr.atoms, &{unquote.(Sort.atom_const(&1)), {:atom, &1}}))
+    |> Kernel.++([{unquote.(Sort.other_atom()), :other_atom}])
+    |> Map.new()
+  end
+
+  # Parses `((|p_x| 3) (|p_xs| (lcons 1 lnil)))` into [{"x", "3"}, {"xs", "[1]"}].
+  defp parse_values(out, ctors) do
     tokens = ~r/\(|\)|\|[^|]*\||[^\s()|]+/ |> Regex.scan(out) |> List.flatten()
 
     case tokens do
@@ -119,7 +141,7 @@ defmodule Vex.Solver do
     parse_list(rest, [x | acc])
   end
 
-  # `ctors` maps a struct constructor name to `{module, field names}`.
+  # `ctors` is `ctors/1`.
   defp value("true", _c), do: true
   defp value("false", _c), do: false
   defp value("lnil", _c), do: []
@@ -130,14 +152,19 @@ defmodule Vex.Solver do
 
   defp value([ctor | args] = other, c) when is_binary(ctor) do
     case c[String.trim(ctor, "|")] do
-      {mod, fields} -> struct(mod, Enum.zip(fields, Enum.map(args, &value(&1, c))))
+      {:struct, mod, fields} -> struct(mod, Enum.zip(fields, Enum.map(args, &value(&1, c))))
+      :tuple -> args |> Enum.map(&value(&1, c)) |> List.to_tuple()
+      :inject -> value(hd(args), c)
+      :other_atom -> :"other_atom_#{value(hd(args), c)}"
       nil -> other
     end
   end
 
   defp value(atom, c) when is_binary(atom) do
     case {c[String.trim(atom, "|")], Integer.parse(atom)} do
-      {{mod, []}, _} -> struct(mod)
+      {{:struct, mod, []}, _} -> struct(mod)
+      {{:atom, a}, _} -> a
+      {:tuple, _} -> {}
       {_, {n, ""}} -> n
       _ -> atom
     end

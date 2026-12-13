@@ -48,6 +48,8 @@ defmodule Vex.Translator do
   end
 
   alias State, as: St
+
+  @type_tests [:is_integer, :is_number, :is_boolean, :is_list, :is_atom, :is_tuple, :is_struct]
   alias Vex.{Sort, Structs}
 
   @prelude """
@@ -93,7 +95,8 @@ defmodule Vex.Translator do
   `%{spec: spec, params: [{name, sort}], result: sort}`.
   """
   def function(spec, sigs) do
-    {:ok, translate(spec, sigs)}
+    {tr, notes} = Sort.recording(fn -> translate(spec, sigs) end)
+    {:ok, Map.merge(tr, datatypes(tr, notes, spec.line))}
   catch
     {:vex_unsupported, reason, line} -> {:skip, reason, line || spec.line}
   end
@@ -112,7 +115,13 @@ defmodule Vex.Translator do
 
     st = Enum.reduce(params, st, fn {n, s}, st -> well_formed(st, param_const(n), s) end)
 
-    {reqs, st} = contract_list(spec.requires, env, st, [])
+    # What the @spec says beyond the sort (which atoms, which union members)
+    # is assumed of the parameters and checked of the result.
+    {ptypes, rtype} = spec_types(spec)
+    tpreds = type_preds(Enum.map(params, fn {n, s} -> {param_const(n), s} end), ptypes)
+
+    {reqs, st} = contract_list(spec.requires, env, %{st | path: tpreds}, tpreds)
+    reqs = tpreds ++ reqs
 
     sort =
       case spec_result(spec) do
@@ -138,6 +147,20 @@ defmodule Vex.Translator do
     {ens, st} = contract_list(spec.ensures, env_r, %{st | path: ens_path}, ens_path)
 
     st =
+      case rtype && Sort.type_pred(result, sort, rtype) do
+        {p, _} when p != "true" ->
+          goal(
+            %{st | path: ens_path},
+            p,
+            "the result matches @spec `#{src(unname(rtype))}`",
+            spec.line
+          )
+
+        _ ->
+          st
+      end
+
+    st =
       spec.ensures
       |> Enum.zip(ens)
       |> Enum.reduce(st, fn {ast, t}, st -> goal(st, t, "ensures #{src(ast)}", line(ast)) end)
@@ -145,7 +168,7 @@ defmodule Vex.Translator do
     goals = Enum.reverse(st.goals)
 
     goals =
-      if reqs == [],
+      if spec.requires == [],
         do: goals,
         else: [
           %{
@@ -165,7 +188,7 @@ defmodule Vex.Translator do
       decls: Enum.reverse(st.decls),
       funs: st.funs,
       preds: Enum.reverse(st.preds),
-      structs: struct_decls(st),
+      struct_mods: st.structs,
       facts: st.facts,
       goals: goals,
       calls: MapSet.delete(st.calls, st.key)
@@ -221,20 +244,19 @@ defmodule Vex.Translator do
         throw(:vex_sort_unknown)
 
       known ->
-        sort =
-          Enum.reduce(known, :any, fn {_, {_, s}}, acc ->
-            case Sort.unify(acc, s) do
-              {:ok, u} -> u
-              :error -> unsupported(line, "branches return values of different types")
-            end
-          end)
+        sort = Enum.reduce(known, :any, fn {_, {_, s}}, acc -> Sort.join(acc, s) end)
+        sort = if match?({:union, _}, sort), do: Sort.ground(sort), else: sort
+
+        if match?({:union, _}, sort) and Sort.contains_range?(sort),
+          do: unsupported(line, "branches return a range or a value of another type")
 
         # `results` is in reverse order: the last arm (the final else) comes first.
         [{_, {last, last_sort}} | rest] = known
+        to = fn t, s -> cast!(t, s, sort, line, "a branch") end
 
         term =
-          Enum.reduce(rest, Sort.cast(last, last_sort, sort), fn {c, {t, s}}, acc ->
-            "(ite #{c} #{Sort.cast(t, s, sort)} #{acc})"
+          Enum.reduce(rest, to.(last, last_sort), fn {c, {t, s}}, acc ->
+            "(ite #{c} #{to.(t, s)} #{acc})"
           end)
 
         {{term, sort}, st}
@@ -252,6 +274,7 @@ defmodule Vex.Translator do
 
     {gterms, st} = Enum.map_reduce(guards, st, &guard(&1, env, &2))
     gconds = if guards == [], do: [], else: [or_(gterms)]
+    env = if match?([_], guards), do: narrow(env, hd(guards)), else: env
     {conds ++ gconds, env, st}
   end
 
@@ -287,6 +310,39 @@ defmodule Vex.Translator do
       true -> {[], Map.put(env, v, val), [v | bound]}
     end
   end
+
+  defp pattern(a, val, env, bound, _line) when is_atom(a),
+    do: {[eq(val, {Sort.atom_const(a), :atom})], env, bound}
+
+  # A structural pattern on a union: it applies to the members it can match.
+  defp pattern(p, {t, {:union, ms} = u}, env, bound, line)
+       when is_list(p) or
+              (is_tuple(p) and
+                 (tuple_size(p) == 2 or elem(p, 0) in [:{}, :%, :%{}, :.., :..//])) do
+    candidates =
+      for m <- ms,
+          {cs, env2, bound2} = pattern(p, {"(#{Sort.union_sel(u, m)} #{t})", m}, env, bound, line),
+          "false" not in cs,
+          do: {Sort.is(Sort.union_ctor(u, m), t), cs, env2, bound2}
+
+    case candidates do
+      [] ->
+        {["false"], env, bound}
+
+      [{is, cs, env2, bound2}] ->
+        {[is | cs], env2, bound2}
+
+      many ->
+        if Enum.all?(many, fn {_, _, _, b} -> b == bound end),
+          do: {[or_(for {is, cs, _, _} <- many, do: and_([is | cs]))], env, bound},
+          else: unsupported(line, "pattern `#{src(p)}` can match values of several types")
+    end
+  end
+
+  defp pattern({a, b}, val, env, bound, line), do: tuple_pattern([a, b], val, env, bound, line)
+
+  defp pattern({:{}, _, elems}, val, env, bound, line) when is_list(elems),
+    do: tuple_pattern(elems, val, env, bound, line)
 
   defp pattern(list, {t, s}, env, bound, line) when is_list(list) do
     case Sort.unify(s, {:list, :any}) do
@@ -331,6 +387,9 @@ defmodule Vex.Translator do
   defp pattern({:%{}, _, kv}, {t, {:struct, mod}}, env, bound, line) when is_list(kv),
     do: field_patterns(mod, kv, t, env, bound, line)
 
+  defp pattern({:%{}, _, kv}, _val, env, bound, _line) when is_list(kv),
+    do: {["false"], env, bound}
+
   defp pattern({:=, _, [a, b]}, val, env, bound, line) do
     {c1, env, bound} = pattern(a, val, env, bound, line)
     {c2, env, bound} = pattern(b, val, env, bound, line)
@@ -340,10 +399,26 @@ defmodule Vex.Translator do
   defp pattern(other, _val, _env, _bound, line),
     do: unsupported(line_of(other) || line, "unsupported pattern `#{src(other)}`")
 
+  defp tuple_pattern(elems, {t, s}, env, bound, line) do
+    case s do
+      {:tuple, ss} when length(ss) == length(elems) ->
+        [elems, ss, 0..(length(ss) - 1)//1]
+        |> Enum.zip()
+        |> Enum.reduce({[], env, bound}, fn {p, es, i}, {cs, env, bound} ->
+          {c, env, bound} = pattern(p, {"(#{Sort.tuple_sel(s, i)} #{t})", es}, env, bound, line)
+          {cs ++ c, env, bound}
+        end)
+
+      _ ->
+        {["false"], env, bound}
+    end
+  end
+
   # -- expressions -------------------------------------------------------------
 
   defp expr(n, _env, st) when is_integer(n), do: {{int_lit(n), :int}, st}
   defp expr(b, _env, st) when is_boolean(b), do: {{Atom.to_string(b), :bool}, st}
+  defp expr(a, _env, st) when is_atom(a), do: {{Sort.atom_const(a), :atom}, st}
 
   defp expr([], _env, st), do: {{"(as lnil #{Sort.smt({:list, :any})})", {:list, :any}}, st}
 
@@ -496,6 +571,36 @@ defmodule Vex.Translator do
         "function bodies with #{inspect(keys -- [:do])} are not supported"
       )
 
+  defp expr({a, b}, env, st), do: tuple([a, b], env, st)
+  defp expr({:{}, _, elems}, env, st) when is_list(elems), do: tuple(elems, env, st)
+
+  defp expr({:elem, meta, [tup, i]} = ast, env, st) do
+    {{t, s}, st} = expr(tup, env, st)
+
+    case s do
+      {:tuple, ss} when is_integer(i) and i >= 0 and i < length(ss) ->
+        {{"(#{Sort.tuple_sel(s, i)} #{t})", Enum.at(ss, i)}, st}
+
+      _ ->
+        unsupported(
+          meta[:line],
+          "`#{src(ast)}` needs a tuple and a literal index within it, got #{Sort.show(s)}"
+        )
+    end
+  end
+
+  defp expr({:tuple_size, meta, [tup]} = ast, env, st) do
+    case expr(tup, env, st) do
+      {{_, {:tuple, ss}}, st} ->
+        {{int_lit(length(ss)), :int}, st}
+
+      {{_, s}, _} ->
+        unsupported(meta[:line], "`#{src(ast)}` needs a tuple, got #{Sort.show(s)}")
+    end
+  end
+
+  defp expr({:is_nil, meta, [a]}, env, st), do: expr({:==, meta, [a, nil]}, env, st)
+
   defp expr({:__block__, _, [e]}, env, st), do: expr(e, env, st)
   defp expr({:__block__, _, exprs}, env, st) when exprs != [], do: block(exprs, env, st)
   defp expr({:=, _, [_, _]} = ast, env, st), do: block([ast], env, st)
@@ -519,23 +624,18 @@ defmodule Vex.Translator do
   defp expr({:/, meta, [_, _]}, _env, _st),
     do: unsupported(meta[:line], "`/` returns a float; floats are not supported (use div/2)")
 
-  defp expr({op, meta, [a, b]}, env, st) when op in [:==, :===, :!=, :!==] do
-    {{ta, sa}, st} = expr(a, env, st)
-    {{tb, sb}, st} = expr(b, env, st)
+  defp expr({op, meta, [a, b]} = ast, env, st) when op in [:==, :===, :!=, :!==] do
+    {va, st} = expr(a, env, st)
+    {vb, st} = expr(b, env, st)
 
     t =
-      case Sort.unify(sa, sb) do
-        {:ok, s} ->
-          "(= #{Sort.cast(ta, sa, s)} #{Sort.cast(tb, sb, s)})"
-
-        :error ->
-          unsupported(
-            meta[:line],
-            "comparing values of different types in `#{src({op, meta, [a, b]})}`"
-          )
+      try do
+        eq(va, vb)
+      catch
+        {:vex_unsupported, reason, nil} -> unsupported(meta[:line], "#{reason} in `#{src(ast)}`")
       end
 
-    {{if(op in [:!=, :!==], do: "(not #{t})", else: t), :bool}, st}
+    {{if(op in [:!=, :!==], do: neg(t), else: t), :bool}, st}
   end
 
   defp expr({op, _, [a, b]}, env, st) when op in [:<, :>, :<=, :>=] do
@@ -546,7 +646,7 @@ defmodule Vex.Translator do
 
   defp expr({op, _, [a, b]}, env, st) when op in [:and, :&&] do
     {{ta, _}, st} = bool!(a, env, st)
-    {{tb, _}, st} = in_path(st, [ta], &bool!(b, env, &1))
+    {{tb, _}, st} = in_path(st, [ta], &bool!(b, narrow(env, a), &1))
     {{"(and #{ta} #{tb})", :bool}, st}
   end
 
@@ -580,33 +680,27 @@ defmodule Vex.Translator do
     {{"(ite (#{cmp} #{ta} #{tb}) #{ta} #{tb})", :int}, st}
   end
 
-  defp expr({:is_struct, _, [a, mod]}, env, st) when is_atom(mod) do
-    {{_, sort}, st} = expr(a, env, st)
-    {{to_string(sort == struct_sort(mod)), :bool}, st}
-  end
+  defp expr({op, _, [a | extra]}, env, st)
+       when op in @type_tests and
+              (extra == [] or (op == :is_struct and length(extra) == 1 and is_atom(hd(extra)))) do
+    {{t, sort}, st} = expr(a, env, st)
 
-  defp expr({:is_struct, _, [a]}, env, st) do
-    {{_, sort}, st} = expr(a, env, st)
-    {{to_string(sort == :range or match?({:struct, _}, sort)), :bool}, st}
-  end
+    test =
+      case sort do
+        {:union, ms} = u ->
+          or_(for m <- ms, test_matches?(op, extra, m), do: Sort.is(Sort.union_ctor(u, m), t))
 
-  defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean, :is_list] do
-    {{_, sort}, st} = expr(a, env, st)
-
-    result =
-      case op do
-        :is_boolean -> sort == :bool
-        :is_list -> match?({:list, _}, sort)
-        _ -> sort == :int
+        s ->
+          to_string(test_matches?(op, extra, s))
       end
 
-    {{to_string(result), :bool}, st}
+    {{test, :bool}, st}
   end
 
   defp expr({:if, meta, [c, opts]}, env, st) when is_list(opts) do
     {d, e} = if_branches(opts, meta, "if")
     {{tc, _}, st} = bool!(c, env, st)
-    arms(st, [{tc, &expr(d, env, &1)}, {"true", &expr(e, env, &1)}], meta[:line])
+    arms(st, [{tc, &expr(d, narrow(env, c), &1)}, {"true", &expr(e, env, &1)}], meta[:line])
   end
 
   defp expr({:unless, meta, [c, opts]}, env, st) when is_list(opts) do
@@ -627,8 +721,13 @@ defmodule Vex.Translator do
         do: st,
         else: goal(st, or_(conds), "a cond clause matches (no CondClauseError)", meta[:line])
 
-    bodies = Enum.map(clauses, fn {:->, _, [_, body]} -> body end)
-    arms(st, Enum.zip_with(conds, bodies, fn c, b -> {c, &expr(b, env, &1)} end), meta[:line])
+    arms(
+      st,
+      Enum.zip_with(conds, clauses, fn c, {:->, _, [[ca], b]} ->
+        {c, &expr(b, narrow(env, ca), &1)}
+      end),
+      meta[:line]
+    )
   end
 
   defp expr({:case, meta, [subject, [do: clauses]]}, env, st) do
@@ -738,13 +837,11 @@ defmodule Vex.Translator do
     {env, st}
   end
 
+  # A missing `else` returns nil.
   defp if_branches(opts, meta, kw) do
-    case {Keyword.fetch(opts, :do), Keyword.fetch(opts, :else)} do
-      {{:ok, d}, {:ok, e}} ->
-        {d, e}
-
-      _ ->
-        unsupported(meta[:line], "`#{kw}` without `else` can return nil, which is not supported")
+    case Keyword.fetch(opts, :do) do
+      {:ok, d} -> {d, Keyword.get(opts, :else)}
+      :error -> unsupported(meta[:line], "`#{kw}` needs a `do` block")
     end
   end
 
@@ -779,6 +876,34 @@ defmodule Vex.Translator do
     cenv = Map.new(Enum.zip(param_sorts, vals), fn {{n, _}, v} -> {n, v} end)
     st = if key == st.key, do: termination(st, cenv, line), else: st
 
+    {ptypes, rtype} = spec_types(callee)
+
+    st =
+      param_sorts
+      |> Enum.zip(vals)
+      |> Enum.with_index()
+      |> Enum.reduce(st, fn {{{p, ps}, {t, _}}, i}, st ->
+        case Enum.at(ptypes, i) do
+          nil ->
+            st
+
+          type ->
+            case Sort.type_pred(t, ps, type) do
+              {"true", _} ->
+                st
+
+              {c, _} ->
+                goal(
+                  st,
+                  c,
+                  "argument `#{p}` of #{name} matches @spec `#{src(unname(type))}`",
+                  line
+                )
+            end
+        end
+      end)
+
+    argpreds = type_preds(vals, ptypes)
     {reqs, st} = callsite(callee.requires, cenv, st)
 
     st =
@@ -789,13 +914,21 @@ defmodule Vex.Translator do
 
     {r, st} = fresh(st, rsort)
 
+    {ens, st} =
+      if callee.ensures == [],
+        do: {[], st},
+        else: callsite(callee.ensures, Map.put(cenv, :result, {r, rsort}), st)
+
+    rpred = if rtype, do: elem(Sort.type_pred(r, rsort, rtype), 0), else: "true"
+
     st =
-      if callee.ensures == [] do
-        st
-      else
-        {ens, st} = callsite(callee.ensures, Map.put(cenv, :result, {r, rsort}), st)
-        fact = "(=> #{and_(st.path ++ reqs)} #{and_(ens)})"
-        %{st | assumptions: [fact | st.assumptions]}
+      case Enum.reject(ens ++ [rpred], &(&1 == "true")) do
+        [] ->
+          st
+
+        post ->
+          fact = "(=> #{and_(st.path ++ argpreds ++ reqs)} #{and_(post)})"
+          %{st | assumptions: [fact | st.assumptions]}
       end
 
     {{r, rsort}, %{st | calls: MapSet.put(st.calls, key)}}
@@ -876,16 +1009,16 @@ defmodule Vex.Translator do
           true ->
             default = Map.fetch!(info.defaults, f)
 
-            if default == nil or
-                 not (is_integer(default) or is_boolean(default) or is_list(default)) do
+            missing = fn ->
               unsupported(
                 line,
                 "field `#{f}` of %#{inspect(mod)}{} must be given: its default #{inspect(default)} is outside the subset"
               )
             end
 
+            unless simple_value?(default), do: missing.()
             {{t, s}, st} = expr(Macro.escape(default), env, st)
-            {cast!(t, s, fs, line, "the default of field `#{f}` of %#{inspect(mod)}{}"), st}
+            {coerce(t, s, fs) || missing.(), st}
         end
       end)
 
@@ -914,37 +1047,57 @@ defmodule Vex.Translator do
     end)
   end
 
-  # Datatype declarations of every struct the queries mention, nested
-  # structs first.
-  defp struct_decls(st) do
+  # Datatypes the queries mention (structs, tuples, unions), each after the
+  # datatypes it is built from, and the atom literals they use.
+  defp datatypes(tr, notes, line) do
     roots =
-      Enum.flat_map(st.decls, fn {_, s} -> Sort.structs(s) end) ++ MapSet.to_list(st.structs)
+      (Enum.reject(notes, &match?({:atom_lit, _}, &1)) ++
+         Enum.map(tr.decls, &elem(&1, 1)) ++ Enum.map(tr.struct_mods, &{:struct, &1}))
+      |> Enum.map(&Sort.ground/1)
+      |> Enum.uniq()
 
-    {order, _} = Enum.reduce(Enum.uniq(roots), {[], []}, &visit_struct(&1, &2, [], st))
-    Enum.reverse(order)
+    {order, _} = Enum.reduce(roots, {[], MapSet.new()}, &visit(&1, &2, [], line))
+    atoms = for({:atom_lit, a} <- notes, do: a) |> Enum.sort()
+    %{datatypes: Enum.reverse(order), atoms: atoms}
   end
 
-  defp visit_struct(mod, {order, seen} = acc, path, st) do
+  defp visit(sort, {order, seen} = acc, path, line) do
     cond do
-      mod in path ->
-        unsupported(st.spec.line, "%#{inspect(mod)}{} refers to itself, which is not supported")
-
-      mod in seen ->
+      sort in seen ->
         acc
 
-      true ->
+      match?({:struct, _}, sort) ->
+        {:struct, mod} = sort
+
+        if mod in path,
+          do: unsupported(line, "%#{inspect(mod)}{} refers to itself, which is not supported")
+
         info =
           case Structs.info(mod) do
             {:ok, info} -> info
-            {:error, reason} -> unsupported(st.spec.line, reason)
+            {:error, reason} -> unsupported(line, reason)
           end
 
-        deps = Enum.flat_map(info.fields, fn {_, s} -> Sort.structs(s) end)
-
         {order, seen} =
-          Enum.reduce(deps, {order, [mod | seen]}, &visit_struct(&1, &2, [mod | path], st))
+          info.fields
+          |> Enum.map(&elem(&1, 1))
+          |> Enum.reduce({order, MapSet.put(seen, sort)}, &visit(&1, &2, [mod | path], line))
 
-        {[info | order], seen}
+        {[{:struct, info} | order], seen}
+
+      match?({:list, _}, sort) ->
+        visit(elem(sort, 1), acc, path, line)
+
+      match?({kind, _} when kind in [:tuple, :union], sort) ->
+        {order, seen} =
+          sort
+          |> Sort.children()
+          |> Enum.reduce({order, MapSet.put(seen, sort)}, &visit(&1, &2, path, line))
+
+        {[{:sort, sort} | order], seen}
+
+      true ->
+        acc
     end
   end
 
@@ -1012,19 +1165,15 @@ defmodule Vex.Translator do
           )
 
         sorts ->
-          Enum.reduce(sorts, :any, fn s, acc ->
-            case Sort.unify(acc, s) do
-              {:ok, u} ->
-                u
-
-              :error ->
-                unsupported(
-                  spec.line,
-                  "parameter `#{name}` of #{fa(spec)} is used with different types"
-                )
-            end
-          end)
+          Enum.reduce(sorts, :any, &Sort.join(&2, &1))
           |> then(fn sort ->
+            if match?({:union, _}, sort) and Sort.contains_range?(sort) do
+              unsupported(
+                spec.line,
+                "parameter `#{name}` of #{fa(spec)} is a range or a value of another type"
+              )
+            end
+
             if Sort.ground(sort) != sort do
               unsupported(
                 spec.line,
@@ -1059,6 +1208,9 @@ defmodule Vex.Translator do
   defp pattern_sorts(n, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts({:-, _, [n]}, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts(b, _g, _l) when is_boolean(b), do: [:bool]
+  defp pattern_sorts(a, _g, _l) when is_atom(a), do: [:atom]
+  defp pattern_sorts({a, b}, g, l), do: tuple_sorts([a, b], g, l)
+  defp pattern_sorts({:{}, _, es}, g, l) when is_list(es), do: tuple_sorts(es, g, l)
   defp pattern_sorts({:=, _, [a, b]}, g, l), do: pattern_sorts(a, g, l) ++ pattern_sorts(b, g, l)
 
   defp pattern_sorts({:\\, _, _}, _g, l),
@@ -1076,6 +1228,12 @@ defmodule Vex.Translator do
         {:is_list, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
           {n, [{:list, :any} | acc]}
 
+        {:is_atom, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
+          {n, [{:union, [:atom, :bool]} | acc]}
+
+        {:is_nil, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
+          {n, [:atom | acc]}
+
         {:is_struct, _, [{^v, _, c}, mod]} = n, acc when is_atom(c) and is_atom(mod) ->
           {n, [struct_sort(mod) | acc]}
 
@@ -1087,6 +1245,18 @@ defmodule Vex.Translator do
   end
 
   defp pattern_sorts(_, _g, _l), do: []
+
+  defp tuple_sorts(elems, g, l) do
+    sorts =
+      Enum.map(elems, fn e ->
+        case pattern_sorts(e, g, l) do
+          [] -> nil
+          ss -> Enum.reduce(ss, :any, &Sort.join(&2, &1))
+        end
+      end)
+
+    if nil in sorts, do: [], else: [{:tuple, sorts}]
+  end
 
   # -- helpers -----------------------------------------------------------------
 
@@ -1136,28 +1306,157 @@ defmodule Vex.Translator do
         {{Sort.cast(t, s, u), u}, st}
 
       :error ->
+        hint =
+          if match?({:union, _}, s),
+            do: "; narrow it first with `case` or a guard such as is_integer/1",
+            else: ""
+
         unsupported(
           line_of(e) || st.spec.line,
-          "expected `#{src(e)}` to be #{Sort.show(want)}, got #{Sort.show(s)}"
+          "expected `#{src(e)}` to be #{Sort.show(want)}, got #{Sort.show(s)}#{hint}"
         )
     end
   end
 
   defp cast!(t, from, to, line, what) do
-    case Sort.unify(from, to) do
-      {:ok, ^to} ->
-        Sort.cast(t, from, to)
+    coerce(t, from, to) ||
+      unsupported(line, "#{what} is #{Sort.show(from)}, expected #{Sort.show(to)}")
+  end
 
-      _ ->
-        unsupported(line, "#{what} is #{Sort.show(from)}, expected #{Sort.show(to)}")
+  # The term `t` of sort `from` as a term of sort `to`, or nil: fills in an
+  # unknown list element type, or injects into a union.
+  defp coerce(t, from, to) do
+    case Sort.unify(from, to) do
+      {:ok, ^to} -> Sort.cast(t, from, to)
+      {:ok, _} -> nil
+      :error -> inject(t, from, to)
     end
   end
 
+  defp inject(t, {:union, fms} = from, {:union, _} = to) do
+    if Sort.subsort?(from, to) do
+      wrap = fn m ->
+        "(#{Sort.union_ctor(to, Sort.member_for(m, to))} (#{Sort.union_sel(from, m)} #{t}))"
+      end
+
+      [last | rest] = Enum.reverse(fms)
+
+      Enum.reduce(rest, wrap.(last), fn m, acc ->
+        "(ite #{Sort.is(Sort.union_ctor(from, m), t)} #{wrap.(m)} #{acc})"
+      end)
+    end
+  end
+
+  defp inject(t, from, {:union, _} = to) do
+    case Sort.member_for(from, to) do
+      nil -> nil
+      m -> "(#{Sort.union_ctor(to, m)} #{Sort.cast(t, from, m)})"
+    end
+  end
+
+  defp inject(_t, _from, _to), do: nil
+
+  # Equality of two values whose sorts may differ: values of different sorts
+  # are different, and unions compare member by member.
   defp eq({t1, s1}, {t2, s2}) do
     case Sort.unify(s1, s2) do
-      {:ok, s} -> "(= #{Sort.cast(t1, s1, s)} #{Sort.cast(t2, s2, s)})"
-      :error -> "false"
+      {:ok, s} ->
+        "(= #{Sort.cast(t1, s1, s)} #{Sort.cast(t2, s2, s)})"
+
+      :error ->
+        conds =
+          for m1 <- Sort.members(s1), m2 <- Sort.members(s2), kind(m1) == kind(m2) do
+            case Sort.unify(m1, m2) do
+              {:ok, u} ->
+                {c1, v1} = view(t1, s1, m1)
+                {c2, v2} = view(t2, s2, m2)
+                and_([c1, c2, "(= #{Sort.cast(v1, m1, u)} #{Sort.cast(v2, m2, u)})"])
+
+              :error ->
+                unsupported(nil, "comparing #{Sort.show(m1)} with #{Sort.show(m2)}")
+            end
+          end
+
+        or_(conds)
     end
+  end
+
+  defp view(t, {:union, _} = u, m),
+    do: {Sort.is(Sort.union_ctor(u, m), t), "(#{Sort.union_sel(u, m)} #{t})"}
+
+  defp view(t, _s, _m), do: {"true", t}
+
+  defp kind({:list, _}), do: :list
+  defp kind({:tuple, ss}), do: {:tuple, length(ss)}
+  defp kind(s), do: s
+
+  defp tuple(elems, env, st) do
+    {vals, st} = Enum.map_reduce(elems, st, &expr(&1, env, &2))
+    sorts = Enum.map(vals, fn {_, s} -> Sort.ground(s) end)
+
+    if Enum.any?(sorts, &Sort.contains_range?/1),
+      do: unsupported(st.spec.line, "tuples of ranges are not supported")
+
+    ts = {:tuple, sorts}
+    args = Enum.zip_with(vals, sorts, fn {t, s}, g -> " " <> Sort.cast(t, s, g) end)
+
+    term =
+      if args == [], do: Sort.tuple_ctor(ts), else: "(#{Sort.tuple_ctor(ts)}#{Enum.join(args)})"
+
+    {{term, ts}, st}
+  end
+
+  defp test_matches?(op, extra, sort) do
+    case {op, sort} do
+      {op, :int} when op in [:is_integer, :is_number] -> true
+      {op, :bool} when op in [:is_boolean, :is_atom] -> true
+      {:is_atom, :atom} -> true
+      {:is_list, {:list, _}} -> true
+      {:is_tuple, {:tuple, _}} -> true
+      {:is_struct, :range} -> extra in [[], [Range]]
+      {:is_struct, {:struct, m}} -> extra in [[], [m]]
+      _ -> false
+    end
+  end
+
+  # After a type test such as `is_integer(x)` holds, a variable bound to a
+  # union is the member the test picks (when it picks exactly one).
+  defp narrow(env, {op, _, [a, b]}) when op in [:and, :&&], do: env |> narrow(a) |> narrow(b)
+
+  defp narrow(env, {op, _, [{v, _, ctx} | extra]})
+       when op in @type_tests and is_atom(v) and is_atom(ctx) do
+    with {t, {:union, ms} = u} <- env[v],
+         [m] <- Enum.filter(ms, &test_matches?(op, extra, &1)) do
+      Map.put(env, v, {"(#{Sort.union_sel(u, m)} #{t})", m})
+    else
+      _ -> env
+    end
+  end
+
+  defp narrow(env, _cond), do: env
+
+  defp simple_value?(v) when is_integer(v) or is_atom(v), do: true
+  defp simple_value?(v) when is_list(v), do: Enum.all?(v, &simple_value?/1)
+  defp simple_value?(v) when is_tuple(v), do: v |> Tuple.to_list() |> Enum.all?(&simple_value?/1)
+  defp simple_value?(_), do: false
+
+  defp unname({:"::", _, [{_, _, ctx}, type]}) when is_atom(ctx), do: type
+  defp unname(type), do: type
+
+  defp spec_types(%{types: %{params: ps, result: r}}), do: {ps || [], r}
+  defp spec_types(_), do: {[], nil}
+
+  # The @spec type conditions of some `{term, sort}` values beyond their sorts.
+  defp type_preds(vals, types) do
+    vals
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {{t, s}, i} ->
+      case Enum.at(types, i) do
+        nil -> []
+        type -> [elem(Sort.type_pred(t, s, type), 0)]
+      end
+    end)
+    |> Enum.reject(&(&1 == "true"))
   end
 
   defp use_fun(st, kind, sort), do: %{st | funs: MapSet.put(st.funs, {kind, sort})}

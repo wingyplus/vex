@@ -111,6 +111,31 @@ defmodule VexTest.Bad do
   # Breaks the precondition of a function in another module.
   def div_by_zero(a) when is_integer(a), do: Vex.Examples.safe_div(a, 0)
 
+  # `:of` is not in the @spec.
+  @spec switch(integer()) :: :on | :off
+  def switch(n), do: if(n > 0, do: :on, else: :of)
+
+  @spec speed(mode :: :fast | :slow) :: integer()
+  def speed(:fast), do: 2
+  def speed(:slow), do: 1
+
+  # `:medium` is not a mode.
+  def medium(n) when is_integer(n), do: speed(:medium) + n
+
+  # The value in `{:ok, v}` can be 0.
+  ensures result > 0
+  @spec unwrap(r :: {:ok, integer()} | :error) :: integer()
+  def unwrap({:ok, v}), do: v
+  def unwrap(:error), do: 1
+
+  # Without a @spec, `res` may be any atom besides `:error`.
+  def unwrap_any(res) when is_atom(res) or is_integer(res) do
+    case res do
+      :error -> 0
+      n when is_integer(n) -> n
+    end
+  end
+
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
   ensures result * b <= a
@@ -248,6 +273,15 @@ defmodule VexTest.Skips do
 
   @spec two_args(xs :: [integer()]) :: boolean()
   def two_args(xs), do: Enum.all?(xs, fn {a, _} -> a > 0 end)
+
+  # `i` is still `nil | integer` here.
+  @spec plus_one(x :: integer() | nil) :: integer()
+  def plus_one(x) do
+    case x do
+      nil -> 0
+      i -> i + 1
+    end
+  end
 
   # The element type is unknown: bump([true]) would raise.
   def bump(xs) when is_list(xs) do
@@ -404,6 +438,20 @@ defmodule VexTest do
       assert 0 in list
     end
 
+    test "atoms, tuples and unions", %{bad: bad} do
+      assert failed_goal(result(bad, :switch, 1)).desc ==
+               "the result matches @spec `:on | :off`"
+
+      assert failed_goal(result(bad, :medium, 1)).desc ==
+               "argument `mode` of speed/1 matches @spec `:fast | :slow`"
+
+      assert [{"r", "{:ok, 0}"}] = failed_goal(result(bad, :unwrap, 1)).counterexample
+
+      r = result(bad, :unwrap_any, 1)
+      assert failed_goal(r).desc =~ "a case clause matches"
+      assert [{"res", ":other_atom_" <> _}] = failed_goal(r).counterexample
+    end
+
     test "calls to other modules", %{bad: bad} do
       r = result(bad, :div_by_zero, 1)
       assert failed_goal(r).desc == "precondition of Vex.Examples.safe_div/2: b != 0"
@@ -445,6 +493,10 @@ defmodule VexTest do
 
       assert result(results, :two_args, 1).reason =~ "needs `fn x -> ... end`"
       assert result(results, :bump, 1).reason =~ "cannot infer the element type of parameter `xs`"
+
+      assert result(results, :plus_one, 1).reason =~
+               "expected `i` to be integer, got atom | integer; narrow it first"
+
       assert Vex.Report.exit_code(results) == 3
     end
   end
@@ -467,6 +519,10 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.clamp_in(50, 0, 10) == 10
     assert Vex.Examples.box(5, 2) == %Vex.Examples.Box{lo: 2, hi: 5}
     assert Vex.Examples.bump_all([1, 2], 2) == [2, 3]
+    assert Vex.Examples.checked_div(7, 2) == {:ok, 3} and Vex.Examples.checked_div(7, 0) == :error
+    assert Vex.Examples.magnitude(-4) == 4
+    assert Vex.Examples.index_of([5, 6, 7], 7) == 2 and Vex.Examples.index_of([5], 7) == nil
+    assert Vex.Examples.swap({1, 2}) == {2, 1}
     assert_raise Vex.ContractError, fn -> Vex.Examples.sum_positive([1, 0]) end
     assert Vex.Examples.Point.move_x(%Vex.Examples.Point{x: 1, y: 2}, 3).x == 4
     assert_raise Vex.ContractError, fn -> Vex.Examples.count_range(1..5//2) end

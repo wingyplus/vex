@@ -171,4 +171,63 @@ defmodule Vex.Examples do
       false -> -x * -x
     end
   end
+
+  # Atoms, tuples and unions: `{:ok, q}` or `:error`.
+  requires a >= 0 and b >= 0
+
+  ensures (case result do
+             {:ok, q} -> q >= 0 and q <= a
+             :error -> b == 0
+           end)
+
+  @spec checked_div(a :: integer(), b :: integer()) :: {:ok, integer()} | :error
+  def checked_div(_a, 0), do: :error
+  def checked_div(a, b), do: {:ok, div(a, b)}
+
+  requires a >= 0 and b >= 0
+  ensures result >= 0 and result <= a
+  @spec div_or_zero(integer(), integer()) :: integer()
+  def div_or_zero(a, b) do
+    case checked_div(a, b) do
+      {:ok, q} -> q
+      :error -> 0
+    end
+  end
+
+  # The @spec says which atoms come back, so the caller's `case` needs no
+  # catch-all clause.
+  ensures (result == :neg and n < 0) or (result == :zero and n == 0) or
+            (result == :pos and n > 0)
+
+  @spec sign(integer()) :: :neg | :zero | :pos
+  def sign(n) when n < 0, do: :neg
+  def sign(0), do: :zero
+  def sign(_n), do: :pos
+
+  ensures result >= 0
+  @spec magnitude(integer()) :: integer()
+  def magnitude(n) do
+    case sign(n) do
+      :neg -> -n
+      :zero -> 0
+      :pos -> n
+    end
+  end
+
+  # `nil` or an integer.
+  ensures if is_integer(result), do: result >= 0 and result < length(xs), else: true
+  @spec index_of(xs :: [integer()], x :: integer()) :: non_neg_integer() | nil
+  def index_of([], _x), do: nil
+  def index_of([x | _], x), do: 0
+
+  def index_of([_ | t], x) do
+    case index_of(t, x) do
+      nil -> nil
+      i when is_integer(i) -> i + 1
+    end
+  end
+
+  ensures elem(result, 0) == elem(p, 1) and elem(result, 1) == elem(p, 0)
+  @spec swap(p :: {integer(), integer()}) :: {integer(), integer()}
+  def swap({a, b}), do: {b, a}
 end

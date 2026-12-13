@@ -63,6 +63,9 @@ defmodule Vex do
     * a range step is non-zero
     * direct recursion terminates
     * callees' `requires` hold at every call site
+    * where a `@spec` names atoms (`:on | :off`) or union members
+      (`{:ok, integer()} | :error`): the result is one of them, and so is
+      each argument passed to the function
 
   With contracts:
 
@@ -79,15 +82,45 @@ defmodule Vex do
   ## Types
 
   The supported types are integers (unbounded, as on the BEAM), booleans,
-  proper lists (nested too), ranges, and structs whose fields have these
-  types. A parameter's type comes from its `@spec` (`integer()`,
-  `non_neg_integer()`, `boolean()`, `[t]`, `list(t)`, `Range.t()`,
-  `Mod.t()`, `t()`, `%Mod{}`, ...), from `is_integer/1`, `is_boolean/1`,
-  `is_list/1` or `is_struct(x, Mod)` guards, or from literal, list, range and
-  struct patterns. A list parameter needs a known element type, usually from
-  `@spec`, or it is skipped.
+  atoms (`nil` included), tuples, proper lists (nested too), ranges, structs
+  whose fields have these types, and unions of them such as
+  `{:ok, integer()} | :error` or `integer() | nil`. A parameter's type comes
+  from its `@spec` (`integer()`, `non_neg_integer()`, `boolean()`, `atom()`,
+  `:ok`, `{t1, t2}`, `t1 | t2`, `[t]`, `list(t)`, `Range.t()`, `Mod.t()`,
+  `t()`, `%Mod{}`, ...), from `is_integer/1`, `is_boolean/1`, `is_atom/1`,
+  `is_nil/1`, `is_list/1` or `is_struct(x, Mod)` guards, or from literal,
+  tuple, list, range and struct patterns. When clauses use different types
+  (`def f(nil)` and `def f(n) when is_integer(n)`), the parameter is their
+  union. A list parameter needs a known element type, usually from `@spec`,
+  or it is skipped.
 
   **The proof assumes inputs have these types.** It does not check them.
+
+  ## Atoms, tuples and unions
+
+      requires a >= 0 and b >= 0
+
+      ensures (case result do
+                 {:ok, q} -> q >= 0 and q <= a
+                 :error -> b == 0
+               end)
+
+      @spec checked_div(a :: integer(), b :: integer()) :: {:ok, integer()} | :error
+      def checked_div(_a, 0), do: :error
+      def checked_div(a, b), do: {:ok, div(a, b)}
+
+  A value whose type is a union must be narrowed before it is used as one
+  member: by a pattern (`{:ok, q} ->`), or by a type test in a guard, `if`,
+  `cond` or the left side of `and` (`i when is_integer(i) ->`). `x + 1` on an
+  `integer() | nil` is skipped with a hint. `elem/2` (with a literal index),
+  `tuple_size/1`, `==` across types (always false) and `if` without `else`
+  (returns `nil`) work as in Elixir.
+
+  The atoms a `@spec` lists are part of the proof. With
+  `@spec sign(integer()) :: :neg | :zero | :pos`, Vex proves `sign/1` returns
+  only those atoms, and a caller's `case sign(n)` with three clauses needs no
+  catch-all. Without such a type, an atom value may be any atom; a
+  counterexample may then show a made-up one, like `:other_atom_3`.
 
   ## Lists
 
@@ -221,8 +254,8 @@ defmodule Vex do
     * Expressions: `+ - *`, `div`, `rem` (truncating, BEAM semantics), `abs`,
       `max`, `min`, comparisons, `and/or/not/&&/||/!`, and the type tests
       above.
-    * Control: multi-clause functions with guards, `if`/`unless` (with
-      `else`), `cond`, `case` (literal, variable, pin, list, range and struct patterns,
+    * Control: multi-clause functions with guards, `if`/`unless`, `cond`,
+      `case` (literal, variable, pin, tuple, list, range and struct patterns,
       guards), `x = expr` bindings, `|>`.
     * Calls: to verifiable functions in the same module, to public
       functions of other modules that use Vex (`Other.f(x)`, through aliases
@@ -232,7 +265,7 @@ defmodule Vex do
   calls to modules that don't use Vex (such as most of `Enum`; the
   exceptions are `Enum.all?/2`, `Enum.any?/2`, `Enum.member?/2`,
   `Enum.count/1` and `Range.size/1`), floats,
-  maps, tuples, improper or mixed-type lists, anonymous
+  maps, improper or mixed-type lists, anonymous
   functions, mutual recursion (also across modules), `try`/`rescue`, processes, and calls to skipped
   functions. Skipped does not mean failed, but by default `mix vex.verify`
   exits with 3 when anything is skipped.
@@ -254,7 +287,9 @@ defmodule Vex do
   ## Trust and limits
 
     * Z3's answers are trusted; no proof certificates are produced.
-    * Parameter and struct field types are assumptions, not checks.
+    * Parameter and struct field types are assumptions, not checks. That
+      includes the atoms a `@spec` names: they are checked at calls from
+      verified code, not at runtime.
     * Only direct recursion gets a termination proof.
     * Runtime checks do not need the solver and are left out of `:prod`
       builds.

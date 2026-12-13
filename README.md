@@ -33,7 +33,7 @@ them for all inputs with [Z3](https://github.com/Z3Prover/z3), which must be on
 The full documentation is in the module docs:
 
 - [`Vex`](lib/vex.ex): contracts, what gets proved, supported types (integers,
-  booleans, lists, ranges, structs), termination, and limits. In IEx: `h Vex`.
+  booleans, atoms, tuples, unions, lists, ranges, structs), termination, and limits. In IEx: `h Vex`.
 - [`Mix.Tasks.Vex.Verify`](lib/mix/tasks/vex.verify.ex): the
   `mix vex.verify` command, its options and exit codes. Run
   `mix help vex.verify`.
