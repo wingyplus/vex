@@ -1,0 +1,685 @@
+defmodule Vex.Translator do
+  @moduledoc false
+  # Translates one function (its clauses and contract) into SMT-LIB terms and a
+  # list of proof goals.
+  #
+  # Model:
+  #   * Elixir integers -> SMT `Int` (unbounded, like the BEAM), booleans -> `Bool`.
+  #   * Parameter types come from `is_integer/1` / `is_boolean/1` guards and
+  #     literal patterns. They are assumptions: the function is proved for
+  #     inputs of those types.
+  #   * Calls are modular: a callee's `requires` become goals at the call site,
+  #     and its `ensures` become assumptions about a fresh result constant.
+  #   * Self-calls also get a termination goal on the measure.
+  #
+  # Unsupported constructs `throw({:vex_unsupported, reason, line})`.
+
+  defmodule State do
+    @moduledoc false
+    defstruct spec: nil,
+              key: nil,
+              sigs: %{},
+              params: [],
+              self_result: nil,
+              decls: [],
+              assumptions: [],
+              goals: [],
+              counter: 0,
+              path: [],
+              mode: :body,
+              probe: false,
+              calls: MapSet.new()
+  end
+
+  alias State, as: St
+
+  @prelude """
+  (define-fun ex_div ((a Int) (b Int)) Int
+    (ite (= (>= a 0) (> b 0)) (div (abs a) (abs b)) (- (div (abs a) (abs b)))))
+  (define-fun ex_rem ((a Int) (b Int)) Int (- a (* b (ex_div a b))))
+  """
+
+  @doc "SMT-LIB definitions of Elixir's truncating `div/2` and `rem/2`."
+  def prelude, do: @prelude
+
+  def param_const(name), do: "|p_#{name}|"
+
+  @doc """
+  Returns `{:ok, translation}` or `{:skip, reason, line}`.
+
+  `sigs` maps `{name, arity}` of already-translated functions to
+  `%{spec: spec, params: [{name, sort}], result: sort}`.
+  """
+  def function(spec, sigs) do
+    {:ok, translate(spec, sigs)}
+  catch
+    {:vex_unsupported, reason, line} -> {:skip, reason, line || spec.line}
+  end
+
+  defp translate(spec, sigs) do
+    params = param_sorts(spec)
+    env = Map.new(params, fn {name, sort} -> {name, {param_const(name), sort}} end)
+
+    st = %St{
+      spec: spec,
+      key: {spec.name, spec.arity},
+      sigs: sigs,
+      params: params,
+      decls: Enum.map(params, fn {n, s} -> {param_const(n), s} end)
+    }
+
+    {reqs, st} = contract_list(spec.requires, env, st, [])
+
+    sort =
+      try do
+        {{{_, sort}, _covered}, _} = clauses(spec, %{st | probe: true, path: reqs})
+        sort
+      catch
+        :vex_sort_unknown -> unsupported(spec.line, "cannot infer the result type of #{fa(spec)}")
+      end
+
+    st = %{st | self_result: sort, path: reqs}
+    {{{result, ^sort}, covered}, st} = clauses(spec, st)
+
+    ens_path = reqs ++ [covered]
+    env_r = Map.put(env, :result, {result, sort})
+    {ens, st} = contract_list(spec.ensures, env_r, %{st | path: ens_path}, ens_path)
+
+    st =
+      spec.ensures
+      |> Enum.zip(ens)
+      |> Enum.reduce(st, fn {ast, t}, st -> goal(st, t, "ensures #{src(ast)}", line(ast)) end)
+
+    goals = Enum.reverse(st.goals)
+
+    goals =
+      if reqs == [],
+        do: goals,
+        else: [
+          %{
+            kind: :satisfiable,
+            path: [],
+            assumptions: [],
+            cond: and_(reqs),
+            desc: "requires is satisfiable",
+            line: spec.line
+          }
+          | goals
+        ]
+
+    %{
+      params: params,
+      result_sort: sort,
+      decls: Enum.reverse(st.decls),
+      goals: goals,
+      calls: MapSet.delete(st.calls, st.key)
+    }
+  end
+
+  # -- clauses -----------------------------------------------------------------
+
+  defp clauses(spec, st) do
+    terms = Enum.map(st.params, fn {n, s} -> {param_const(n), s} end)
+
+    {arms, st} =
+      Enum.map_reduce(spec.clauses, st, fn cl, st ->
+        {conds, cenv, st} = match_clause(cl.args, terms, cl.guards, %{}, st, cl.line)
+        {{and_(conds), cenv, cl.body}, st}
+      end)
+
+    covered = or_(Enum.map(arms, &elem(&1, 0)))
+    st = goal(st, covered, "a clause of #{fa(spec)} matches (no FunctionClauseError)", spec.line)
+
+    {res, st} =
+      arms(st, Enum.map(arms, fn {c, cenv, body} -> {c, &expr(body, cenv, &1)} end), spec.line)
+
+    {{res, covered}, st}
+  end
+
+  # Builds an if-then-else chain. Each arm runs with its condition (and the
+  # negation of the earlier ones) added to the path. In probe mode, arms whose
+  # type depends on the unknown result type of the function are skipped.
+  defp arms(st, arms, line) do
+    base = st.path
+
+    {results, st, _} =
+      Enum.reduce(arms, {[], st, []}, fn {c, fun}, {acc, st, negs} ->
+        st1 = %{st | path: base ++ negs ++ [c]}
+
+        {res, st1} =
+          if st.probe do
+            try do
+              fun.(st1)
+            catch
+              :vex_sort_unknown -> {:unknown, st1}
+            end
+          else
+            fun.(st1)
+          end
+
+        {[{c, res} | acc], %{st1 | path: base}, negs ++ [neg(c)]}
+      end)
+
+    case Enum.reject(results, &match?({_, :unknown}, &1)) do
+      [] ->
+        throw(:vex_sort_unknown)
+
+      [{_, {last, sort}} | rest] = known ->
+        if known |> Enum.map(fn {_, {_, s}} -> s end) |> Enum.uniq() |> length() > 1 do
+          unsupported(line, "branches return values of different types")
+        end
+
+        term = Enum.reduce(rest, last, fn {c, {t, _}}, acc -> "(ite #{c} #{t} #{acc})" end)
+        {{term, sort}, st}
+    end
+  end
+
+  defp match_clause(patterns, terms, guards, env, st, line) do
+    {conds, env, _bound} =
+      patterns
+      |> Enum.zip(terms)
+      |> Enum.reduce({[], env, []}, fn {p, t}, {cs, env, bound} ->
+        {c, env, bound} = pattern(p, t, env, bound, line)
+        {cs ++ c, env, bound}
+      end)
+
+    {gterms, st} = Enum.map_reduce(guards, st, &guard(&1, env, &2))
+    gconds = if guards == [], do: [], else: [or_(gterms)]
+    {conds ++ gconds, env, st}
+  end
+
+  defp guard(g, env, st) do
+    mode = st.mode
+    {{t, _}, st} = bool!(g, env, %{st | mode: :guard})
+    {t, %{st | mode: mode}}
+  end
+
+  # -- patterns ----------------------------------------------------------------
+
+  defp pattern(n, val, env, bound, _line) when is_integer(n),
+    do: {[eq(val, {int_lit(n), :int})], env, bound}
+
+  defp pattern({:-, _, [n]}, val, env, bound, _line) when is_integer(n),
+    do: {[eq(val, {int_lit(-n), :int})], env, bound}
+
+  defp pattern(b, val, env, bound, _line) when is_boolean(b),
+    do: {[eq(val, {Atom.to_string(b), :bool})], env, bound}
+
+  defp pattern({:^, meta, [{v, _, ctx}]}, val, env, bound, _line)
+       when is_atom(v) and is_atom(ctx) do
+    case Map.fetch(env, v) do
+      {:ok, pinned} -> {[eq(val, pinned)], env, bound}
+      :error -> unsupported(meta[:line], "unbound pinned variable `^#{v}`")
+    end
+  end
+
+  defp pattern({v, _, ctx}, val, env, bound, _line) when is_atom(v) and is_atom(ctx) do
+    cond do
+      String.starts_with?(Atom.to_string(v), "_") -> {[], env, bound}
+      v in bound -> {[eq(val, Map.fetch!(env, v))], env, bound}
+      true -> {[], Map.put(env, v, val), [v | bound]}
+    end
+  end
+
+  defp pattern({:=, _, [a, b]}, val, env, bound, line) do
+    {c1, env, bound} = pattern(a, val, env, bound, line)
+    {c2, env, bound} = pattern(b, val, env, bound, line)
+    {c1 ++ c2, env, bound}
+  end
+
+  defp pattern(other, _val, _env, _bound, line),
+    do: unsupported(line_of(other) || line, "unsupported pattern `#{src(other)}`")
+
+  # -- expressions -------------------------------------------------------------
+
+  defp expr(n, _env, st) when is_integer(n), do: {{int_lit(n), :int}, st}
+  defp expr(b, _env, st) when is_boolean(b), do: {{Atom.to_string(b), :bool}, st}
+
+  defp expr({:__vex_unsupported_body__, keys}, _env, st),
+    do:
+      unsupported(
+        st.spec.line,
+        "function bodies with #{inspect(keys -- [:do])} are not supported"
+      )
+
+  defp expr({:__block__, _, [e]}, env, st), do: expr(e, env, st)
+  defp expr({:__block__, _, exprs}, env, st) when exprs != [], do: block(exprs, env, st)
+  defp expr({:=, _, [_, _]} = ast, env, st), do: block([ast], env, st)
+
+  defp expr({:|>, _, [l, {f, m, args}]}, env, st) when is_list(args),
+    do: expr({f, m, [l | args]}, env, st)
+
+  defp expr({op, _, [a, b]}, env, st) when op in [:+, :-, :*] do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    {{"(#{op} #{ta} #{tb})", :int}, st}
+  end
+
+  defp expr({:-, _, [a]}, env, st) do
+    {{ta, _}, st} = int!(a, env, st)
+    {{"(- #{ta})", :int}, st}
+  end
+
+  defp expr({:+, _, [a]}, env, st), do: int!(a, env, st)
+
+  defp expr({:/, meta, [_, _]}, _env, _st),
+    do: unsupported(meta[:line], "`/` returns a float; floats are not supported (use div/2)")
+
+  defp expr({op, meta, [a, b]}, env, st) when op in [:==, :===, :!=, :!==] do
+    {{ta, sa}, st} = expr(a, env, st)
+    {{tb, sb}, st} = expr(b, env, st)
+
+    if sa != sb,
+      do:
+        unsupported(
+          meta[:line],
+          "comparing values of different types in `#{src({op, meta, [a, b]})}`"
+        )
+
+    t = "(= #{ta} #{tb})"
+    {{if(op in [:!=, :!==], do: "(not #{t})", else: t), :bool}, st}
+  end
+
+  defp expr({op, _, [a, b]}, env, st) when op in [:<, :>, :<=, :>=] do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    {{"(#{op} #{ta} #{tb})", :bool}, st}
+  end
+
+  defp expr({op, _, [a, b]}, env, st) when op in [:and, :&&] do
+    {{ta, _}, st} = bool!(a, env, st)
+    {{tb, _}, st} = in_path(st, [ta], &bool!(b, env, &1))
+    {{"(and #{ta} #{tb})", :bool}, st}
+  end
+
+  defp expr({op, _, [a, b]}, env, st) when op in [:or, :||] do
+    {{ta, _}, st} = bool!(a, env, st)
+    {{tb, _}, st} = in_path(st, [neg(ta)], &bool!(b, env, &1))
+    {{"(or #{ta} #{tb})", :bool}, st}
+  end
+
+  defp expr({op, _, [a]}, env, st) when op in [:not, :!] do
+    {{ta, _}, st} = bool!(a, env, st)
+    {{neg(ta), :bool}, st}
+  end
+
+  defp expr({op, meta, [a, b]} = ast, env, st) when op in [:div, :rem] do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    st = goal(st, "(not (= #{tb} 0))", "no division by zero in `#{src(ast)}`", meta[:line])
+    {{"(ex_#{op} #{ta} #{tb})", :int}, st}
+  end
+
+  defp expr({:abs, _, [a]}, env, st) do
+    {{ta, _}, st} = int!(a, env, st)
+    {{"(abs #{ta})", :int}, st}
+  end
+
+  defp expr({op, _, [a, b]}, env, st) when op in [:max, :min] do
+    {{ta, _}, st} = int!(a, env, st)
+    {{tb, _}, st} = int!(b, env, st)
+    cmp = if op == :max, do: ">=", else: "<="
+    {{"(ite (#{cmp} #{ta} #{tb}) #{ta} #{tb})", :int}, st}
+  end
+
+  defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean] do
+    {{_, sort}, st} = expr(a, env, st)
+    want = if op == :is_boolean, do: :bool, else: :int
+    {{to_string(sort == want), :bool}, st}
+  end
+
+  defp expr({:if, meta, [c, opts]}, env, st) when is_list(opts) do
+    {d, e} = if_branches(opts, meta, "if")
+    {{tc, _}, st} = bool!(c, env, st)
+    arms(st, [{tc, &expr(d, env, &1)}, {"true", &expr(e, env, &1)}], meta[:line])
+  end
+
+  defp expr({:unless, meta, [c, opts]}, env, st) when is_list(opts) do
+    {d, e} = if_branches(opts, meta, "unless")
+    {{tc, _}, st} = bool!(c, env, st)
+    arms(st, [{neg(tc), &expr(d, env, &1)}, {"true", &expr(e, env, &1)}], meta[:line])
+  end
+
+  defp expr({:cond, meta, [[do: clauses]]}, env, st) do
+    {conds, st, _} =
+      Enum.reduce(clauses, {[], st, []}, fn {:->, _, [[c], _body]}, {acc, st, negs} ->
+        {{tc, _}, st} = in_path(st, negs, &bool!(c, env, &1))
+        {acc ++ [tc], st, negs ++ [neg(tc)]}
+      end)
+
+    st =
+      if "true" in conds,
+        do: st,
+        else: goal(st, or_(conds), "a cond clause matches (no CondClauseError)", meta[:line])
+
+    bodies = Enum.map(clauses, fn {:->, _, [_, body]} -> body end)
+    arms(st, Enum.zip_with(conds, bodies, fn c, b -> {c, &expr(b, env, &1)} end), meta[:line])
+  end
+
+  defp expr({:case, meta, [subject, [do: clauses]]}, env, st) do
+    {val, st} = expr(subject, env, st)
+
+    {arms_, st} =
+      Enum.map_reduce(clauses, st, fn {:->, m, [[p], body]}, st ->
+        {pat, guards} =
+          case p do
+            {:when, _, [pat, g]} -> {pat, [g]}
+            pat -> {pat, []}
+          end
+
+        {conds, cenv, st} = match_clause([pat], [val], guards, env, st, m[:line])
+        {{and_(conds), cenv, body}, st}
+      end)
+
+    covered = or_(Enum.map(arms_, &elem(&1, 0)))
+    st = goal(st, covered, "a case clause matches (no CaseClauseError)", meta[:line])
+    arms(st, Enum.map(arms_, fn {c, cenv, b} -> {c, &expr(b, cenv, &1)} end), meta[:line])
+  end
+
+  defp expr({name, meta, ctx}, env, st) when is_atom(name) and is_atom(ctx) do
+    case Map.fetch(env, name) do
+      {:ok, val} -> {val, st}
+      :error -> unsupported(meta[:line], "unbound variable `#{name}`")
+    end
+  end
+
+  defp expr({f, meta, args}, env, st) when is_atom(f) and is_list(args),
+    do: call(f, meta, args, env, st)
+
+  defp expr({{:., _, _}, meta, _} = ast, _env, _st),
+    do: unsupported(meta[:line], "remote calls are not supported (`#{src(ast)}`)")
+
+  defp expr(ast, _env, st),
+    do: unsupported(line_of(ast) || st.spec.line, "unsupported expression `#{src(ast)}`")
+
+  defp block(exprs, env, st) do
+    {last, init} = List.pop_at(exprs, -1)
+
+    {env, st} =
+      Enum.reduce(init, {env, st}, fn
+        {:=, m, [pat, rhs]}, {env, st} ->
+          {val, st} = expr(rhs, env, st)
+          bind(pat, val, env, st, m[:line])
+
+        e, {env, st} ->
+          {_, st} = expr(e, env, st)
+          {env, st}
+      end)
+
+    case last do
+      {:=, m, [pat, rhs]} ->
+        {val, st} = expr(rhs, env, st)
+        {_env, st} = bind(pat, val, env, st, m[:line])
+        {val, st}
+
+      e ->
+        expr(e, env, st)
+    end
+  end
+
+  defp bind(pat, val, env, st, line) do
+    {conds, env, _} = pattern(pat, val, env, [], line)
+
+    st =
+      if conds == [],
+        do: st,
+        else: goal(st, and_(conds), "match succeeds in `#{src(pat)} = ...` (no MatchError)", line)
+
+    {env, st}
+  end
+
+  defp if_branches(opts, meta, kw) do
+    case {Keyword.fetch(opts, :do), Keyword.fetch(opts, :else)} do
+      {{:ok, d}, {:ok, e}} ->
+        {d, e}
+
+      _ ->
+        unsupported(meta[:line], "`#{kw}` without `else` can return nil, which is not supported")
+    end
+  end
+
+  # -- calls -------------------------------------------------------------------
+
+  defp call(f, meta, args, env, st) do
+    line = meta[:line]
+    key = {f, length(args)}
+    name = "#{f}/#{length(args)}"
+
+    if st.mode in [:contract, :callsite, :guard] do
+      unsupported(line, "calls to #{name} are not allowed in contracts or guards")
+    end
+
+    {callee, param_sorts, rsort} =
+      cond do
+        key == st.key ->
+          {st.spec, st.params, st.self_result || throw(:vex_sort_unknown)}
+
+        sig = Map.get(st.sigs, key) ->
+          {sig.spec, sig.params, sig.result}
+
+        true ->
+          unsupported(line, "call to #{name}, which is not a verifiable function of this module")
+      end
+
+    {vals, st} = Enum.map_reduce(args, st, &expr(&1, env, &2))
+
+    Enum.zip(vals, param_sorts)
+    |> Enum.each(fn {{_, s}, {p, ps}} ->
+      if s != ps, do: unsupported(line, "argument `#{p}` of #{name} has the wrong type")
+    end)
+
+    cenv = Map.new(Enum.zip(param_sorts, vals), fn {{n, _}, v} -> {n, v} end)
+    st = if key == st.key, do: termination(st, cenv, line), else: st
+
+    {reqs, st} = callsite(callee.requires, cenv, st)
+
+    st =
+      Enum.zip(callee.requires, reqs)
+      |> Enum.reduce(st, fn {ast, t}, st ->
+        goal(st, t, "precondition of #{name}: #{src(ast)}", line)
+      end)
+
+    {r, st} = fresh(st, rsort)
+
+    st =
+      if callee.ensures == [] do
+        st
+      else
+        {ens, st} = callsite(callee.ensures, Map.put(cenv, :result, {r, rsort}), st)
+        fact = "(=> #{and_(st.path ++ reqs)} #{and_(ens)})"
+        %{st | assumptions: [fact | st.assumptions]}
+      end
+
+    {{r, rsort}, %{st | calls: MapSet.put(st.calls, key)}}
+  end
+
+  defp termination(st, cenv, line) do
+    measure =
+      st.spec.decreases ||
+        case Enum.find(st.params, fn {_, s} -> s == :int end) do
+          {n, _} ->
+            {n, [], nil}
+
+          nil ->
+            unsupported(line, "recursive call needs an integer parameter or a `decreases` clause")
+        end
+
+    penv = Map.new(st.params, fn {n, s} -> {n, {param_const(n), s}} end)
+    {[m0], st} = callsite([measure], penv, st, &int!/3)
+    {[m1], st} = callsite([measure], cenv, st, &int!/3)
+
+    goal(
+      st,
+      "(and (>= #{m1} 0) (< #{m1} #{m0}))",
+      "termination: `#{src(measure)}` decreases and stays non-negative",
+      line
+    )
+  end
+
+  defp fresh(st, sort) do
+    name = "|r_#{st.counter}|"
+    {name, %{st | counter: st.counter + 1, decls: [{name, sort} | st.decls]}}
+  end
+
+  # -- contracts ---------------------------------------------------------------
+
+  # Contract clauses are translated in order; each one is checked for
+  # well-definedness (e.g. division by zero) assuming the earlier ones hold.
+  defp contract_list(exprs, env, st, base_path) do
+    {mode, path} = {st.mode, st.path}
+
+    {terms, st} =
+      Enum.reduce(exprs, {[], st}, fn e, {acc, st} ->
+        st = %{st | mode: :contract, path: base_path ++ Enum.reverse(acc)}
+        {{t, _}, st} = bool!(e, env, st)
+        {[t | acc], st}
+      end)
+
+    {Enum.reverse(terms), %{st | mode: mode, path: path}}
+  end
+
+  # Contracts of a callee, instantiated with the call's arguments. Goals are
+  # dropped: their well-definedness is checked when the callee is verified.
+  defp callsite(exprs, env, st, check \\ &bool!/3) do
+    mode = st.mode
+
+    {terms, st} =
+      Enum.map_reduce(exprs, %{st | mode: :callsite}, fn e, st ->
+        {{t, _}, st} = check.(e, env, st)
+        {t, st}
+      end)
+
+    {terms, %{st | mode: mode}}
+  end
+
+  # -- parameter sorts ---------------------------------------------------------
+
+  defp param_sorts(spec) do
+    spec.params
+    |> Enum.with_index()
+    |> Enum.map(fn {name, i} ->
+      sorts =
+        for cl <- spec.clauses,
+            s <- pattern_sorts(Enum.at(cl.args, i), cl.guards, cl.line),
+            uniq: true,
+            do: s
+
+      case sorts do
+        [s] ->
+          {name, s}
+
+        [] ->
+          unsupported(
+            spec.line,
+            "cannot infer the type of parameter `#{name}` of #{fa(spec)}; " <>
+              "add an is_integer/1 or is_boolean/1 guard"
+          )
+
+        _ ->
+          unsupported(
+            spec.line,
+            "parameter `#{name}` of #{fa(spec)} is used with different types"
+          )
+      end
+    end)
+  end
+
+  defp pattern_sorts(n, _g, _l) when is_integer(n), do: [:int]
+  defp pattern_sorts({:-, _, [n]}, _g, _l) when is_integer(n), do: [:int]
+  defp pattern_sorts(b, _g, _l) when is_boolean(b), do: [:bool]
+  defp pattern_sorts({:=, _, [a, b]}, g, l), do: pattern_sorts(a, g, l) ++ pattern_sorts(b, g, l)
+
+  defp pattern_sorts({:\\, _, _}, _g, l),
+    do: unsupported(l, "default arguments are not supported")
+
+  defp pattern_sorts({v, _, ctx}, guards, _l) when is_atom(v) and is_atom(ctx) do
+    {_, acc} =
+      Macro.prewalk(guards, [], fn
+        {:is_integer, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:int | acc]}
+        {:is_boolean, _, [{^v, _, c}]} = n, acc when is_atom(c) -> {n, [:bool | acc]}
+        n, acc -> {n, acc}
+      end)
+
+    acc
+  end
+
+  defp pattern_sorts(_, _g, _l), do: []
+
+  # -- helpers -----------------------------------------------------------------
+
+  defp goal(st, cond, desc, line) do
+    case st.mode do
+      :guard ->
+        unsupported(line, "partial operation in a guard: #{desc}")
+
+      :callsite ->
+        st
+
+      _ ->
+        # Snapshot the call facts known *so far*: a goal must not use the
+        # postcondition of a call made at or after it (that would let a
+        # self-call's termination goal be discharged by its own result).
+        g = %{
+          kind: :valid,
+          path: st.path,
+          assumptions: Enum.reverse(st.assumptions),
+          cond: cond,
+          desc: desc,
+          line: line || st.spec.line
+        }
+
+        %{st | goals: [g | st.goals]}
+    end
+  end
+
+  defp in_path(st, conds, fun) do
+    path = st.path
+    {res, st} = fun.(%{st | path: path ++ conds})
+    {res, %{st | path: path}}
+  end
+
+  defp int!(e, env, st), do: typed!(e, env, st, :int, "an integer")
+  defp bool!(e, env, st), do: typed!(e, env, st, :bool, "a boolean")
+
+  defp typed!(e, env, st, sort, what) do
+    case expr(e, env, st) do
+      {{_, ^sort}, _} = ok -> ok
+      _ -> unsupported(line_of(e) || st.spec.line, "expected `#{src(e)}` to be #{what}")
+    end
+  end
+
+  defp eq({t1, s}, {t2, s}), do: "(= #{t1} #{t2})"
+  defp eq(_, _), do: "false"
+
+  defp int_lit(n) when n >= 0, do: Integer.to_string(n)
+  defp int_lit(n), do: "(- #{-n})"
+
+  def and_(xs) do
+    case Enum.reject(xs, &(&1 == "true")) do
+      [] -> "true"
+      [x] -> x
+      xs -> "(and #{Enum.join(xs, " ")})"
+    end
+  end
+
+  defp or_(xs) do
+    cond do
+      "true" in xs -> "true"
+      xs == [] -> "false"
+      match?([_], xs) -> hd(xs)
+      true -> "(or #{Enum.join(xs, " ")})"
+    end
+  end
+
+  defp neg("true"), do: "false"
+  defp neg("false"), do: "true"
+  defp neg(t), do: "(not #{t})"
+
+  defp unsupported(line, reason), do: throw({:vex_unsupported, reason, line})
+
+  defp src(ast), do: ast |> Macro.to_string() |> String.replace(~r/\s+/, " ")
+  defp line(ast), do: line_of(ast)
+  defp line_of({_, meta, _}) when is_list(meta), do: meta[:line]
+  defp line_of(_), do: nil
+  defp fa(spec), do: "#{spec.name}/#{spec.arity}"
+end
