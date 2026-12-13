@@ -18,6 +18,9 @@ defmodule Vex.Collector do
       Module.get_attribute(mod, :vex_sealed) ->
         :ok
 
+      name == :__struct__ ->
+        :ok
+
       kind not in [:def, :defp] ->
         if Module.get_attribute(mod, :vex_pending) != [] do
           compile_error!(env, "requires/ensures/decreases must be followed by a def or defp")
@@ -44,9 +47,9 @@ defmodule Vex.Collector do
             end
 
           contract = %{
-            requires: for({:requires, e} <- pending, do: e),
-            ensures: for({:ensures, e} <- pending, do: e),
-            decreases: decreases
+            requires: for({:requires, e} <- pending, do: expand_aliases(e, env)),
+            ensures: for({:ensures, e} <- pending, do: expand_aliases(e, env)),
+            decreases: decreases && expand_aliases(decreases, env)
           }
 
           contracts = Module.get_attribute(mod, :vex_contracts)
@@ -57,15 +60,35 @@ defmodule Vex.Collector do
         entry = %{
           key: key,
           kind: kind,
-          args: args,
-          guards: guards,
-          body: normalize_body(body),
+          args: expand_aliases(args, env),
+          guards: expand_aliases(guards, env),
+          body: body |> normalize_body() |> expand_aliases(env),
           head?: body == nil,
           line: env.line
         }
 
         Module.put_attribute(mod, :vex_defs, [entry | defs])
     end
+  end
+
+  # Resolves `Alias` and `__MODULE__` to module atoms, using the aliases in
+  # scope. Only these nodes are touched, so macros like `if` stay unexpanded.
+  defp expand_aliases(ast, env) do
+    Macro.prewalk(ast, fn
+      {:__aliases__, _, _} = a -> Macro.expand(a, env)
+      {:__MODULE__, _, ctx} when is_atom(ctx) -> env.module
+      other -> other
+    end)
+  end
+
+  # In a @spec or @type, also resolve the local `t()` to `Module.t()`.
+  defp expand_type(ast, env) do
+    ast
+    |> expand_aliases(env)
+    |> Macro.prewalk(fn
+      {:t, meta, []} -> {{:., meta, [env.module, :t]}, meta, []}
+      other -> other
+    end)
   end
 
   defp normalize_body(nil), do: nil
@@ -87,7 +110,7 @@ defmodule Vex.Collector do
 
     defs = Enum.reverse(Module.get_attribute(mod, :vex_defs))
     contracts = Module.get_attribute(mod, :vex_contracts)
-    types = typespecs(mod)
+    types = typespecs(env)
 
     specs =
       defs
@@ -108,13 +131,16 @@ defmodule Vex.Collector do
       unquote_splicing(wrappers)
       @doc false
       def __vex__, do: unquote(Macro.escape(specs))
+
+      @doc false
+      def __vex_types__, do: unquote(Macro.escape(own_types(env)))
     end
   end
 
   # `@spec name(args) :: result` with exactly one spec per function.
-  defp typespecs(mod) do
-    for {:spec, {:"::", _, [{name, _, args}, result]}, _} <-
-          Module.get_attribute(mod, :spec) || [],
+  defp typespecs(env) do
+    for {:spec, spec, _} <- Module.get_attribute(env.module, :spec) || [],
+        {:"::", _, [{name, _, args}, result]} = expand_type(spec, env),
         is_atom(name) and is_list(args) do
       {{name, length(args)}, %{params: args, result: result}}
     end
@@ -123,6 +149,16 @@ defmodule Vex.Collector do
       {key, [types]} -> {key, types}
       {key, _overloaded} -> {key, nil}
     end)
+  end
+
+  # The module's own `@type t`, so struct field types are known without
+  # reading a .beam file (modules defined in .exs files have none).
+  defp own_types(env) do
+    for {:type, {:"::", _, [{:t, _, args}, body]}, _} <-
+          Module.get_attribute(env.module, :type) || [],
+        args in [[], nil],
+        into: %{},
+        do: {:t, expand_type(body, env)}
   end
 
   defp build_spec(env, {name, arity} = key, entries, contract, types) do

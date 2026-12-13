@@ -95,7 +95,7 @@ defmodule Vex.Verifier do
     end
 
     {status, cex, message} =
-      case {goal.kind, Solver.run(script, opts)} do
+      case {goal.kind, Solver.run(script, Keyword.put(opts, :structs, tr.structs))} do
         {:valid, :unsat} -> {:proved, nil, nil}
         {:valid, {:sat, model}} -> {:failed, model, nil}
         {:satisfiable, {:sat, _}} -> {:proved, nil, nil}

@@ -4,6 +4,8 @@ defmodule Vex.Examples do
   # `MIX_ENV=test mix vex.verify Vex.Examples`.
   use Vex
 
+  alias Vex.Examples.Box
+
   requires b != 0
   ensures result * b + rem(a, b) == a
   def safe_div(a, b) when is_integer(a) and is_integer(b), do: div(a, b)
@@ -110,6 +112,17 @@ defmodule Vex.Examples do
   def count_range(first..last//1) do
     if first > last, do: 0, else: 1 + count_range((first + 1)..last//1)
   end
+
+  # -- structs -----------------------------------------------------------------
+
+  requires box.lo <= box.hi
+  ensures result in box.lo..box.hi
+  @spec clamp_box(x :: integer(), box :: Box.t()) :: integer()
+  def clamp_box(x, %Box{lo: lo, hi: hi}), do: x |> max(lo) |> min(hi)
+
+  ensures result.lo <= result.hi
+  @spec box(a :: integer(), b :: integer()) :: Box.t()
+  def box(a, b), do: %Box{lo: min(a, b), hi: max(a, b)}
 
   # Uses `fact/1`'s contract without looking at its body.
   requires n >= 0

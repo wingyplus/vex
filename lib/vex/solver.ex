@@ -6,7 +6,7 @@ defmodule Vex.Solver do
   @moduledoc false
   # Builds SMT-LIB scripts for single goals and runs them through Z3.
 
-  alias Vex.{Sort, Translator}
+  alias Vex.{Sort, Structs, Translator}
 
   @default_timeout 10_000
 
@@ -33,6 +33,7 @@ defmodule Vex.Solver do
           "(assert #{goal.cond})\n(check-sat)\n"
       end
 
+    structs = Enum.map_join(tr.structs, "", &Structs.declaration/1)
     defs = Enum.map_join(tr.funs, "", &Translator.fun_def/1)
     facts = Enum.map_join(tr.facts, "\n", &"(assert #{&1})")
 
@@ -42,6 +43,7 @@ defmodule Vex.Solver do
     ; #{String.replace(goal.desc, "\n", " ")}
     (set-option :produce-models true)
     #{Translator.prelude()}
+    #{structs}
     #{defs}
     #{decls}
     #{facts}
@@ -66,7 +68,7 @@ defmodule Vex.Solver do
 
       case String.split(out, "\n", parts: 2) do
         ["unsat" | _] -> :unsat
-        ["sat", rest] -> {:sat, parse_values(rest)}
+        ["sat", rest] -> {:sat, parse_values(rest, opts[:structs] || [])}
         ["sat"] -> {:sat, []}
         [line | _] when line in ["unknown", "timeout"] -> :unknown
         _ -> {:error, String.trim(out)}
@@ -83,7 +85,13 @@ defmodule Vex.Solver do
   end
 
   # Parses `((|p_x| 3) (|p_xs| (lcons 1 lnil)))` into [{"x", "3"}, {"xs", "[1]"}].
-  defp parse_values(out) do
+  defp parse_values(out, structs) do
+    # Z3 prints symbols without the |...| quotes when it can, so drop them.
+    ctors =
+      Map.new(structs, fn info ->
+        {String.trim(Structs.ctor(info.module), "|"), {info.module, Keyword.keys(info.fields)}}
+      end)
+
     tokens = ~r/\(|\)|\|[^|]*\||[^\s()|]+/ |> Regex.scan(out) |> List.flatten()
 
     case tokens do
@@ -91,7 +99,9 @@ defmodule Vex.Solver do
         {pairs, _} = parse(tokens)
 
         for [<<"|p_", name::binary>>, value] <- pairs,
-            do: {String.trim_trailing(name, "|"), inspect(value(value), charlists: :as_lists)}
+            do:
+              {String.trim_trailing(name, "|"),
+               inspect(value(value, ctors), charlists: :as_lists)}
 
       _ ->
         []
@@ -109,20 +119,29 @@ defmodule Vex.Solver do
     parse_list(rest, [x | acc])
   end
 
-  defp value("true"), do: true
-  defp value("false"), do: false
-  defp value("lnil"), do: []
-  defp value(["as", "lnil", _]), do: []
-  defp value(["-", n]), do: -value(n)
-  defp value(["lcons", h, t]), do: [value(h) | value(t)]
-  defp value(["rng", f, l, st]), do: Range.new(value(f), value(l), value(st))
+  # `ctors` maps a struct constructor name to `{module, field names}`.
+  defp value("true", _c), do: true
+  defp value("false", _c), do: false
+  defp value("lnil", _c), do: []
+  defp value(["as", "lnil", _], _c), do: []
+  defp value(["-", n], c), do: -value(n, c)
+  defp value(["lcons", h, t], c), do: [value(h, c) | value(t, c)]
+  defp value(["rng", f, l, st], c), do: Range.new(value(f, c), value(l, c), value(st, c))
 
-  defp value(atom) when is_binary(atom) do
-    case Integer.parse(atom) do
-      {n, ""} -> n
+  defp value([ctor | args] = other, c) when is_binary(ctor) do
+    case c[String.trim(ctor, "|")] do
+      {mod, fields} -> struct(mod, Enum.zip(fields, Enum.map(args, &value(&1, c))))
+      nil -> other
+    end
+  end
+
+  defp value(atom, c) when is_binary(atom) do
+    case {c[String.trim(atom, "|")], Integer.parse(atom)} do
+      {{mod, []}, _} -> struct(mod)
+      {_, {n, ""}} -> n
       _ -> atom
     end
   end
 
-  defp value(other), do: other
+  defp value(other, _c), do: other
 end

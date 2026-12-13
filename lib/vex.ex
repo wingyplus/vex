@@ -76,11 +76,12 @@ defmodule Vex do
   ## Types
 
   The supported types are integers (unbounded, as on the BEAM), booleans,
-  proper lists of these (nested too), and ranges. A parameter's type comes
-  from its `@spec` (`integer()`, `non_neg_integer()`, `boolean()`,
-  `[t]`, `list(t)`, `Range.t()`, ...), from `is_integer/1`, `is_boolean/1`,
-  `is_list/1` or `is_struct(x, Range)` guards, or from literal, list and range
-  patterns. A list parameter needs a known element type, usually from
+  proper lists (nested too), ranges, and structs whose fields have these
+  types. A parameter's type comes from its `@spec` (`integer()`,
+  `non_neg_integer()`, `boolean()`, `[t]`, `list(t)`, `Range.t()`,
+  `Mod.t()`, `t()`, `%Mod{}`, ...), from `is_integer/1`, `is_boolean/1`,
+  `is_list/1` or `is_struct(x, Mod)` guards, or from literal, list, range and
+  struct patterns. A list parameter needs a known element type, usually from
   `@spec`, or it is skipped.
 
   **The proof assumes inputs have these types.** It does not check them.
@@ -132,6 +133,42 @@ defmodule Vex do
   `Range.size/1`, `x in range` (which respects the step, also in guards), and
   `==`. Lists of ranges are not supported.
 
+  ## Structs
+
+      defmodule Point do
+        use Vex
+
+        defstruct x: 0, y: 0
+        @type t :: %__MODULE__{x: integer(), y: integer()}
+
+        ensures result.x == p.x + dx and result.y == p.y
+        @spec move_x(p :: t(), dx :: integer()) :: t()
+        def move_x(p, dx), do: %{p | x: p.x + dx}
+
+        ensures result >= 0
+        @spec manhattan(p :: t()) :: non_neg_integer()
+        def manhattan(%__MODULE__{x: x, y: y}), do: abs(x) + abs(y)
+      end
+
+  Supported: `%Mod{k: v}` (omitted fields take their defaults),
+  `%Mod{s | k: v}` and `%{s | k: v}`, `s.field`, `%Mod{k: p}` and `%{k: p}`
+  patterns, `==`, and `is_struct/1,2`. Aliases and `__MODULE__` work.
+
+  Field types come from the struct's `@type t :: %__MODULE__{...}`. When the
+  struct module uses Vex, the type is recorded at compile time; otherwise it
+  is read from the module's `.beam` file, so a struct defined in an `.exs`
+  file must `use Vex`. A function is skipped when:
+
+    * the struct has no `@type t`, or a field type is outside the subset
+      (such as `String.t()`) or is a range
+    * the struct refers to itself, directly or through another struct
+    * a construction omits a field whose default (often `nil`) is outside the
+      subset, or gives a field a value of the wrong type
+
+  As with parameters, **field types are assumed, not checked**: a struct
+  built elsewhere with a wrong field type is outside what the proof covers.
+  Counterexamples print as structs, like `p = %Point{x: 0, y: 0}`.
+
   ## Termination with `decreases`
 
   Each directly recursive call must make the measure smaller while keeping it
@@ -161,14 +198,14 @@ defmodule Vex do
       `max`, `min`, comparisons, `and/or/not/&&/||/!`, and the type tests
       above.
     * Control: multi-clause functions with guards, `if`/`unless` (with
-      `else`), `cond`, `case` (literal, variable, pin, list and range patterns,
+      `else`), `cond`, `case` (literal, variable, pin, list, range and struct patterns,
       guards), `x = expr` bindings, `|>`.
     * Calls: local calls to other verifiable functions in the same module, and
       direct recursion.
 
   Everything else is **skipped**, with the reason reported. That includes
   remote calls (such as `Enum`; `Range.size/1` is the exception), floats,
-  maps, tuples, other structs, improper or mixed-type lists, anonymous
+  maps, tuples, improper or mixed-type lists, anonymous
   functions, mutual recursion, `try`/`rescue`, processes, and calls to skipped
   functions. Skipped does not mean failed, but by default `mix vex.verify`
   exits with 3 when anything is skipped.
@@ -190,7 +227,7 @@ defmodule Vex do
   ## Trust and limits
 
     * Z3's answers are trusted; no proof certificates are produced.
-    * Parameter types are assumptions, not checks.
+    * Parameter and struct field types are assumptions, not checks.
     * Only direct recursion gets a termination proof.
     * Runtime checks do not need the solver and are left out of `:prod`
       builds.

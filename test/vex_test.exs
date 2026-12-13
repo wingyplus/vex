@@ -1,3 +1,25 @@
+defmodule VexTest.Req do
+  use Vex
+  defstruct [:a]
+  @type t :: %__MODULE__{a: integer()}
+end
+
+defmodule VexTest.Named do
+  use Vex
+  defstruct name: "", size: 0
+  @type t :: %__MODULE__{name: String.t(), size: integer()}
+end
+
+defmodule VexTest.WithRange do
+  use Vex
+  defstruct r: 0..1
+  @type t :: %__MODULE__{r: Range.t()}
+end
+
+defmodule VexTest.Untyped do
+  defstruct a: 0
+end
+
 defmodule VexTest.Bad do
   use Vex
 
@@ -64,6 +86,11 @@ defmodule VexTest.Bad do
   ensures result in r
   @spec range_first(r :: Range.t()) :: integer()
   def range_first(r), do: r.first
+
+  # Claims x always grows, but dx may be <= 0.
+  ensures result.x > p.x
+  @spec bump_x(p :: Vex.Examples.Point.t(), dx :: integer()) :: Vex.Examples.Point.t()
+  def bump_x(p, dx), do: %{p | x: p.x + dx}
 
   # Elixir's div truncates towards zero: div(-7, 2) == -3, not -4.
   requires b > 0
@@ -181,6 +208,21 @@ defmodule VexTest.Skips do
   def stringy(n) when is_integer(n), do: Integer.to_string(n)
   def uses_skipped(n) when is_integer(n), do: untyped(n)
   def mixed(n) when is_integer(n), do: [n, true]
+
+  def missing_field(n) when is_integer(n), do: %VexTest.Req{}
+  def wrong_field(n) when is_integer(n), do: %VexTest.Req{a: n > 0}
+  def no_field(n) when is_integer(n), do: %VexTest.Req{a: n}.b
+
+  @spec named_size(s :: VexTest.Named.t()) :: integer()
+  def named_size(s), do: s.size
+
+  @spec range_field(s :: VexTest.WithRange.t()) :: integer()
+  def range_field(s), do: s.r.first
+
+  @spec untyped_a(s :: VexTest.Untyped.t()) :: integer()
+  def untyped_a(s), do: s.a
+
+  def a_map(n) when is_integer(n), do: %{a: n}
 
   # The element type is unknown: bump([true]) would raise.
   def bump(xs) when is_list(xs) do
@@ -318,6 +360,19 @@ defmodule VexTest do
       assert Range.size(range) == 0
     end
 
+    test "structs", %{bad: bad} do
+      goal = failed_goal(result(bad, :bump_x, 2))
+      assert goal.desc == "ensures result.x > p.x"
+      cex = Map.new(goal.counterexample)
+      {point, []} = Code.eval_string(cex["p"])
+      assert %Vex.Examples.Point{} = point
+      assert String.to_integer(cex["dx"]) <= 0
+
+      results = Vex.verify([Vex.Examples.Point, VexTest.Req])
+      assert Enum.all?(results, &(&1.status == :proved)), Vex.Report.format(results)
+      refute Enum.any?(results, &(&1.name == :__struct__))
+    end
+
     test "exit code is 1 on failure", %{bad: bad} do
       assert Vex.Report.exit_code(bad) == 1
     end
@@ -330,6 +385,19 @@ defmodule VexTest do
       assert result(results, :uses_skipped, 1).reason =~ "calls untyped/1"
       assert result(results, :ping, 1).reason =~ "mutual recursion"
       assert result(results, :mixed, 1).reason =~ "mixed-type list"
+
+      assert result(results, :missing_field, 1).reason =~
+               "field `a` of %VexTest.Req{} must be given"
+
+      assert result(results, :wrong_field, 1).reason =~ "is boolean, expected integer"
+      assert result(results, :no_field, 1).reason =~ "has no field `b`"
+      assert result(results, :named_size, 1).reason =~ "field `name` of %VexTest.Named{}"
+      assert result(results, :range_field, 1).reason =~ "is a range"
+
+      assert result(results, :untyped_a, 1).reason =~
+               "cannot read the field types of %VexTest.Untyped{}"
+
+      assert result(results, :a_map, 1).reason =~ "maps are not supported"
       assert result(results, :bump, 1).reason =~ "cannot infer the element type of parameter `xs`"
       assert Vex.Report.exit_code(results) == 3
     end
@@ -351,6 +419,8 @@ defmodule VexRuntimeTest do
     assert Enum.map([2, 7, 42], &Vex.Examples.rank/1) == [2, 3, 1]
     assert Vex.Examples.count_range(3..7//1) == 5
     assert Vex.Examples.clamp_in(50, 0, 10) == 10
+    assert Vex.Examples.box(5, 2) == %Vex.Examples.Box{lo: 2, hi: 5}
+    assert Vex.Examples.Point.move_x(%Vex.Examples.Point{x: 1, y: 2}, 3).x == 4
     assert_raise Vex.ContractError, fn -> Vex.Examples.count_range(1..5//2) end
     assert_raise Vex.ContractError, fn -> Vex.Examples.first([]) end
   end

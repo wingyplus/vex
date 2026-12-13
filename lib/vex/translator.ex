@@ -6,7 +6,8 @@ defmodule Vex.Translator do
   # Model:
   #   * Elixir integers -> SMT `Int` (unbounded, like the BEAM), booleans ->
   #     `Bool`, proper lists -> the datatype `(Lst T)`, ranges -> the record
-  #     `(rng first last step)` (see `Vex.Sort`).
+  #     `(rng first last step)`, structs -> one datatype per struct module
+  #     (see `Vex.Sort` and `Vex.Structs`).
   #   * Parameter types come from `@spec`, `is_integer/1` / `is_boolean/1` /
   #     `is_list/1` guards, and literal and list patterns. They are assumptions:
   #     the function is proved for inputs of those types.
@@ -39,12 +40,13 @@ defmodule Vex.Translator do
               probe: false,
               calls: MapSet.new(),
               funs: MapSet.new(),
+              structs: MapSet.new(),
               apps: %{},
               facts: MapSet.new()
   end
 
   alias State, as: St
-  alias Vex.Sort
+  alias Vex.{Sort, Structs}
 
   @prelude """
   (declare-datatypes ((Rng 0)) (((rng (rfirst Int) (rlast Int) (rstep Int)))))
@@ -57,7 +59,9 @@ defmodule Vex.Translator do
   @doc "SMT-LIB list datatype and Elixir's truncating `div/2` and `rem/2`."
   def prelude, do: @prelude
 
-  def fun_name(kind, list_sort), do: "|#{kind} #{Sort.smt(list_sort)}|"
+  # Struct sorts are themselves |quoted|, and quoted symbols cannot nest.
+  def fun_name(kind, list_sort),
+    do: "|#{kind} #{String.replace(Sort.smt(list_sort), "|", "")}|"
 
   @doc "Recursive definition of `length/1` (`:len`), `++` (`:app`) or `in` (`:mem`) on one list sort."
   def fun_def({kind, {:list, elem} = sort}) do
@@ -158,6 +162,7 @@ defmodule Vex.Translator do
       result_sort: sort,
       decls: Enum.reverse(st.decls),
       funs: st.funs,
+      structs: struct_decls(st),
       facts: st.facts,
       goals: goals,
       calls: MapSet.delete(st.calls, st.key)
@@ -313,6 +318,16 @@ defmodule Vex.Translator do
     end
   end
 
+  defp pattern({:%, _, [mod, {:%{}, _, kv}]}, {t, s}, env, bound, line) when is_atom(mod) do
+    if s == struct_sort(mod) and mod != Range,
+      do: field_patterns(mod, kv, t, env, bound, line),
+      else: {["false"], env, bound}
+  end
+
+  # A map pattern `%{k: p}` on a struct.
+  defp pattern({:%{}, _, kv}, {t, {:struct, mod}}, env, bound, line) when is_list(kv),
+    do: field_patterns(mod, kv, t, env, bound, line)
+
   defp pattern({:=, _, [a, b]}, val, env, bound, line) do
     {c1, env, bound} = pattern(a, val, env, bound, line)
     {c2, env, bound} = pattern(b, val, env, bound, line)
@@ -409,13 +424,50 @@ defmodule Vex.Translator do
     {{"(rng #{ta} #{tb} #{ts})", :range}, st}
   end
 
-  defp expr({{:., _, [r, field]}, meta, []}, env, st) when field in [:first, :last, :step] do
+  # `r.first` on a range, `s.field` on a struct.
+  defp expr({{:., _, [r, field]}, meta, []} = ast, env, st)
+       when is_atom(field) and not is_atom(r) do
     {{t, s}, st} = expr(r, env, st)
-    if s != :range, do: unsupported(meta[:line], "`.#{field}` is only supported on ranges")
-    {{"(r#{field} #{t})", :int}, st}
+
+    case s do
+      :range when field in [:first, :last, :step] ->
+        {{"(r#{field} #{t})", :int}, st}
+
+      {:struct, mod} ->
+        {info, st} = struct_info!(st, mod, meta[:line])
+
+        case List.keyfind(info.fields, field, 0) do
+          {^field, fs} -> {{"(#{Structs.selector(mod, field)} #{t})", fs}, st}
+          nil -> unsupported(meta[:line], "%#{inspect(mod)}{} has no field `#{field}`")
+        end
+
+      _ ->
+        unsupported(meta[:line], "`#{src(ast)}` needs a range or a struct, got #{Sort.show(s)}")
+    end
   end
 
-  defp expr({{:., _, [{:__aliases__, _, [:Range]}, :size]}, _, [r]}, env, st) do
+  # `%Mod{k: v}` and `%Mod{base | k: v}`.
+  defp expr({:%, meta, [mod, {:%{}, _, kv}]}, env, st) when is_atom(mod) do
+    case kv do
+      [{:|, _, [base, updates]}] -> build_struct(mod, base, updates, env, st, meta[:line])
+      _ -> build_struct(mod, nil, kv, env, st, meta[:line])
+    end
+  end
+
+  # `%{base | k: v}` on a struct.
+  defp expr({:%{}, meta, [{:|, _, [base, updates]}]} = ast, env, st) do
+    {{_, s}, _} = expr(base, env, st)
+
+    case s do
+      {:struct, mod} -> build_struct(mod, base, updates, env, st, meta[:line])
+      _ -> unsupported(meta[:line], "maps are not supported (`#{src(ast)}`)")
+    end
+  end
+
+  defp expr({:%{}, meta, _} = ast, _env, _st),
+    do: unsupported(meta[:line], "maps are not supported (`#{src(ast)}`)")
+
+  defp expr({{:., _, [Range, :size]}, _, [r]}, env, st) do
     {{t, _}, st} = typed!(r, env, st, :range)
     {{range_size(t), :int}, st}
   end
@@ -525,9 +577,14 @@ defmodule Vex.Translator do
     {{"(ite (#{cmp} #{ta} #{tb}) #{ta} #{tb})", :int}, st}
   end
 
-  defp expr({:is_struct, _, [a, {:__aliases__, _, [:Range]}]}, env, st) do
+  defp expr({:is_struct, _, [a, mod]}, env, st) when is_atom(mod) do
     {{_, sort}, st} = expr(a, env, st)
-    {{to_string(sort == :range), :bool}, st}
+    {{to_string(sort == struct_sort(mod)), :bool}, st}
+  end
+
+  defp expr({:is_struct, _, [a]}, env, st) do
+    {{_, sort}, st} = expr(a, env, st)
+    {{to_string(sort == :range or match?({:struct, _}, sort)), :bool}, st}
   end
 
   defp expr({op, _, [a]}, env, st) when op in [:is_integer, :is_number, :is_boolean, :is_list] do
@@ -716,7 +773,7 @@ defmodule Vex.Translator do
             {n, [], nil}
 
           {n, :range} ->
-            {{:., [], [{:__aliases__, [], [:Range]}, :size]}, [], [{n, [], nil}]}
+            {{:., [], [Range, :size]}, [], [{n, [], nil}]}
 
           {n, _list} ->
             {:length, [], [{n, [], nil}]}
@@ -738,6 +795,121 @@ defmodule Vex.Translator do
       "termination: `#{src(measure)}` decreases and stays non-negative",
       line
     )
+  end
+
+  defp struct_sort(Range), do: :range
+  defp struct_sort(mod), do: {:struct, mod}
+
+  defp struct_info!(st, mod, line) do
+    case Structs.info(mod) do
+      {:ok, info} -> {info, %{st | structs: MapSet.put(st.structs, mod)}}
+      {:error, reason} -> unsupported(line, reason)
+    end
+  end
+
+  defp build_struct(mod, base, kv, env, st, line) do
+    {info, st} = struct_info!(st, mod, line)
+
+    unless Keyword.keyword?(kv),
+      do: unsupported(line, "struct fields must be given as `key: value`")
+
+    for {k, _} <- kv,
+        not List.keymember?(info.fields, k, 0),
+        do: unsupported(line, "%#{inspect(mod)}{} has no field `#{k}`")
+
+    {base_t, st} =
+      case base do
+        nil ->
+          {nil, st}
+
+        _ ->
+          {{t, _}, st} = typed!(base, env, st, {:struct, mod})
+          {t, st}
+      end
+
+    {args, st} =
+      Enum.map_reduce(info.fields, st, fn {f, fs}, st ->
+        cond do
+          Keyword.has_key?(kv, f) ->
+            {{t, s}, st} = expr(Keyword.fetch!(kv, f), env, st)
+            {cast!(t, s, fs, line, "field `#{f}` of %#{inspect(mod)}{}"), st}
+
+          base_t ->
+            {"(#{Structs.selector(mod, f)} #{base_t})", st}
+
+          true ->
+            default = Map.fetch!(info.defaults, f)
+
+            if default == nil or
+                 not (is_integer(default) or is_boolean(default) or is_list(default)) do
+              unsupported(
+                line,
+                "field `#{f}` of %#{inspect(mod)}{} must be given: its default #{inspect(default)} is outside the subset"
+              )
+            end
+
+            {{t, s}, st} = expr(Macro.escape(default), env, st)
+            {cast!(t, s, fs, line, "the default of field `#{f}` of %#{inspect(mod)}{}"), st}
+        end
+      end)
+
+    term =
+      if args == [],
+        do: Structs.ctor(mod),
+        else: "(#{Structs.ctor(mod)} #{Enum.join(args, " ")})"
+
+    {{term, {:struct, mod}}, st}
+  end
+
+  defp field_patterns(mod, kv, t, env, bound, line) do
+    {:ok, info} = Structs.info(mod)
+
+    Enum.reduce(kv, {[], env, bound}, fn {f, p}, {cs, env, bound} ->
+      case List.keyfind(info.fields, f, 0) do
+        {^f, fs} ->
+          {c, env, bound} =
+            pattern(p, {"(#{Structs.selector(mod, f)} #{t})", fs}, env, bound, line)
+
+          {cs ++ c, env, bound}
+
+        nil ->
+          {["false" | cs], env, bound}
+      end
+    end)
+  end
+
+  # Datatype declarations of every struct the queries mention, nested
+  # structs first.
+  defp struct_decls(st) do
+    roots =
+      Enum.flat_map(st.decls, fn {_, s} -> Sort.structs(s) end) ++ MapSet.to_list(st.structs)
+
+    {order, _} = Enum.reduce(Enum.uniq(roots), {[], []}, &visit_struct(&1, &2, [], st))
+    Enum.reverse(order)
+  end
+
+  defp visit_struct(mod, {order, seen} = acc, path, st) do
+    cond do
+      mod in path ->
+        unsupported(st.spec.line, "%#{inspect(mod)}{} refers to itself, which is not supported")
+
+      mod in seen ->
+        acc
+
+      true ->
+        info =
+          case Structs.info(mod) do
+            {:ok, info} -> info
+            {:error, reason} -> unsupported(st.spec.line, reason)
+          end
+
+        deps = Enum.flat_map(info.fields, fn {_, s} -> Sort.structs(s) end)
+
+        {order, seen} =
+          Enum.reduce(deps, {order, [mod | seen]}, &visit_struct(&1, &2, [mod | path], st))
+
+        {[info | order], seen}
+    end
   end
 
   defp fresh(st, sort) do
@@ -847,6 +1019,7 @@ defmodule Vex.Translator do
   defp pattern_sorts({op, _, args}, _g, _l) when op in [:.., :..//] and length(args) in [2, 3],
     do: [:range]
 
+  defp pattern_sorts({:%, _, [mod, _]}, _g, _l) when is_atom(mod), do: [struct_sort(mod)]
   defp pattern_sorts(n, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts({:-, _, [n]}, _g, _l) when is_integer(n), do: [:int]
   defp pattern_sorts(b, _g, _l) when is_boolean(b), do: [:bool]
@@ -867,8 +1040,8 @@ defmodule Vex.Translator do
         {:is_list, _, [{^v, _, c}]} = n, acc when is_atom(c) ->
           {n, [{:list, :any} | acc]}
 
-        {:is_struct, _, [{^v, _, c}, {:__aliases__, _, [:Range]}]} = n, acc when is_atom(c) ->
-          {n, [:range | acc]}
+        {:is_struct, _, [{^v, _, c}, mod]} = n, acc when is_atom(c) and is_atom(mod) ->
+          {n, [struct_sort(mod) | acc]}
 
         n, acc ->
           {n, acc}

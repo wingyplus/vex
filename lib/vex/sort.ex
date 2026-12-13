@@ -2,7 +2,10 @@ defmodule Vex.Sort do
   @moduledoc false
   # Value types of the verified subset and their SMT-LIB encoding.
   #
-  #   :int | :bool | :range | {:list, sort} | :any
+  #   :int | :bool | :range | {:struct, module} | {:list, sort} | :any
+  #
+  # A struct is an SMT datatype with one constructor, `|%Mod|`, and a selector
+  # `|Mod.field|` per field in sorted order (see `Vex.Structs`).
   #
   # A range is the SMT record `(rng first last step)`. Ranges are scalars
   # only: lists of ranges are not supported, so every range value that
@@ -20,6 +23,7 @@ defmodule Vex.Sort do
   def smt(:int), do: "Int"
   def smt(:bool), do: "Bool"
   def smt(:range), do: "Rng"
+  def smt({:struct, m}), do: "|#{inspect(m)}|"
   def smt({:list, s}), do: "(Lst #{smt(s)})"
   def smt(:any), do: @any
 
@@ -50,11 +54,20 @@ defmodule Vex.Sort do
   def ground({:list, s}), do: {:list, ground(s)}
   def ground(s), do: s
 
+  def structs({:struct, m}), do: [m]
+  def structs({:list, s}), do: structs(s)
+  def structs(_), do: []
+
+  def contains_range?(:range), do: true
+  def contains_range?({:list, s}), do: contains_range?(s)
+  def contains_range?(_), do: false
+
   def ground_term(term), do: String.replace(term, @any, "Int")
 
   def show(:int), do: "integer"
   def show(:bool), do: "boolean"
   def show(:range), do: "range"
+  def show({:struct, m}), do: "%#{inspect(m)}{}"
   def show(:any), do: "term"
   def show({:list, s}), do: "[#{show(s)}]"
 
@@ -72,8 +85,15 @@ defmodule Vex.Sort do
   def from_type({:boolean, _, args}) when args in [[], nil], do: :bool
   def from_type(b) when is_boolean(b), do: :bool
 
-  def from_type({{:., _, [{:__aliases__, _, [:Range]}, :t]}, _, args}) when args in [[], nil],
-    do: :range
+  def from_type({{:., _, [Range, :t]}, _, args}) when args in [[], nil], do: :range
+
+  # `Mod.t()` is a struct type only if Mod defines a struct (not `String.t()`).
+  def from_type({{:., _, [m, :t]}, _, args}) when is_atom(m) and args in [[], nil] do
+    if Code.ensure_loaded?(m) and function_exported?(m, :__struct__, 0), do: {:struct, m}
+  end
+
+  def from_type({:%, _, [Range, _]}), do: :range
+  def from_type({:%, _, [m, {:%{}, _, _}]}) when is_atom(m), do: {:struct, m}
 
   def from_type([]), do: {:list, :any}
   def from_type({:list, _, args}) when args in [[], nil], do: {:list, :any}
