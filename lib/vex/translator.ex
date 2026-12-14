@@ -484,6 +484,10 @@ defmodule Vex.Translator do
     end)
   end
 
+  # A range is a map too (a struct); its fields are not modelled as one.
+  defp pattern({:%{}, _, _} = p, {_, :range}, _env, _bound, line),
+    do: unsupported(line, "map pattern `#{src(p)}` on a range")
+
   defp pattern({:%{}, _, kv}, _val, env, bound, _line) when is_list(kv),
     do: [{["false"], env, bound}]
 
@@ -675,7 +679,7 @@ defmodule Vex.Translator do
           {key, st} = expr(k, env, st)
           {_, st} = map_fetch!(m, key, ast, st, line)
           {val, st} = expr(v, env, st)
-          {map_store(m, key, val, line), st}
+          {{map_store(m, key, val, line), s}, st}
         end)
 
       _ ->
@@ -687,6 +691,9 @@ defmodule Vex.Translator do
   defp expr({:%{}, meta, kv} = ast, env, st) when is_list(kv) do
     line = meta[:line]
     {keys, vals} = Enum.unzip(kv)
+
+    if :__struct__ in keys,
+      do: unsupported(line, "`#{src(ast)}` builds a struct by hand; use `%Mod{}`")
 
     if Enum.all?(keys, &is_atom/1) do
       if length(Enum.uniq(keys)) != length(keys),
@@ -1573,6 +1580,19 @@ defmodule Vex.Translator do
     end)
   end
 
+  defp inject(t, {:tuple, a} = from, {:tuple, b} = to) when length(a) == length(b) do
+    args =
+      [a, b, 0..(length(a) - 1)//1]
+      |> Enum.zip()
+      |> Enum.map(fn {x, y, i} -> coerce("(#{Sort.tuple_sel(from, i)} #{t})", x, y) end)
+
+    cond do
+      nil in args -> nil
+      args == [] -> Sort.tuple_ctor(to)
+      true -> "(#{Sort.tuple_ctor(to)} #{Enum.join(args, " ")})"
+    end
+  end
+
   defp inject(t, from, {:union, _} = to) do
     case Sort.member_for(from, to) do
       nil -> nil
@@ -1591,7 +1611,10 @@ defmodule Vex.Translator do
 
       :error ->
         conds =
-          for m1 <- Sort.members(s1), m2 <- Sort.members(s2), kind(m1) == kind(m2) do
+          for m1 <- Sort.members(s1),
+              m2 <- Sort.members(s2),
+              kind(m1) == kind(m2),
+              not different_keys?(m1, m2) do
             case Sort.unify(m1, m2) do
               {:ok, u} ->
                 {c1, v1} = view(t1, s1, m1)
@@ -1611,6 +1634,9 @@ defmodule Vex.Translator do
     do: {Sort.is(Sort.union_ctor(u, m), t), "(#{Sort.union_sel(u, m)} #{t})"}
 
   defp view(t, _s, _m), do: {"true", t}
+
+  defp different_keys?({:rec, a}, {:rec, b}), do: Keyword.keys(a) != Keyword.keys(b)
+  defp different_keys?(_, _), do: false
 
   defp kind({:list, _}), do: :list
   defp kind({:tuple, ss}), do: {:tuple, length(ss)}

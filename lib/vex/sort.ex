@@ -161,13 +161,13 @@ defmodule Vex.Sort do
   def unify(s, :any), do: {:ok, s}
 
   def unify({:list, a}, {:list, b}) do
-    with {:ok, s} <- unify(a, b), do: {:ok, {:list, s}}
+    with {:ok, s} <- inner(a, b), do: {:ok, {:list, s}}
   end
 
   def unify({:tuple, a}, {:tuple, b}) when length(a) == length(b) do
     Enum.zip(a, b)
     |> Enum.reduce_while({:ok, []}, fn {x, y}, {:ok, acc} ->
-      case unify(x, y) do
+      case inner(x, y) do
         {:ok, s} -> {:cont, {:ok, acc ++ [s]}}
         :error -> {:halt, :error}
       end
@@ -192,7 +192,7 @@ defmodule Vex.Sort do
   def unify({:dmap, _, _} = d, {:rec, []}), do: {:ok, d}
 
   def unify({:dmap, k1, v1}, {:dmap, k2, v2}) do
-    with {:ok, k} <- unify(k1, k2), {:ok, v} <- unify(v1, v2), do: {:ok, {:dmap, k, v}}
+    with {:ok, k} <- inner(k1, k2), {:ok, v} <- inner(v1, v2), do: {:ok, {:dmap, k, v}}
   end
 
   def unify({:union, a}, {:union, b}) when length(a) == length(b) do
@@ -201,6 +201,12 @@ defmodule Vex.Sort do
   end
 
   def unify(_, _), do: :error
+
+  # Inside a list, tuple or map, `%{}` stays a map with no keys: `cast/3` can
+  # only turn a whole term into an empty dynamic map, not one inside it.
+  defp inner({:rec, []}, {:dmap, _, _}), do: :error
+  defp inner({:dmap, _, _}, {:rec, []}), do: :error
+  defp inner(a, b), do: unify(a, b)
 
   @doc "The smallest sort containing both: their union when they differ."
   def join(a, b) do
@@ -305,6 +311,10 @@ defmodule Vex.Sort do
       end)
 
     cond do
+      # A struct written as a map (inference prints them so): not a plain map.
+      Enum.any?(fields, &match?({:__struct__, _}, &1)) ->
+        nil
+
       nil not in fields ->
         sorts = Enum.map(fields, fn {k, t} -> {k, from_type(t)} end)
 

@@ -293,6 +293,17 @@ defmodule VexTest.Skips do
   @spec untyped_a(s :: VexTest.Untyped.t()) :: integer()
   def untyped_a(s), do: s.a
 
+  # A range is a map, but its fields are not modelled as one.
+  @spec range_map(r :: Range.t()) :: integer()
+  def range_map(r) do
+    case r do
+      %{first: _} -> 1
+      _ -> 0
+    end
+  end
+
+  def fake_struct(n) when is_integer(n), do: %{__struct__: VexTest.Req, a: n}
+
   @spec size_of(m :: %{integer() => integer()}) :: integer()
   def size_of(m), do: map_size(m)
 
@@ -542,6 +553,8 @@ defmodule VexTest do
                "cannot read the field types of %VexTest.Untyped{}"
 
       assert result(results, :size_of, 1).reason =~ "needs a map with fixed keys"
+      assert result(results, :range_map, 1).reason =~ "map pattern `%{first: _}` on a range"
+      assert result(results, :fake_struct, 1).reason =~ "builds a struct by hand"
 
       assert result(results, :divides_all, 1).reason =~
                "partial operation in an anonymous function"
@@ -580,6 +593,10 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.swap({1, 2}) == {2, 1}
     assert Vex.Examples.tally(%{a: 1}, :a) == %{a: 2} and Vex.Examples.tally(%{}, :b) == %{b: 1}
     assert Vex.Examples.width(Vex.Examples.span(5, 2)) == 3
+    assert Vex.Examples.count_of(%{a: 4}, :a) == 4 and Vex.Examples.count_of(%{}, :a) == 0
+    assert Vex.Examples.set_existing(%{1 => 2}, 1, 5) == %{1 => 5}
+    assert Vex.Examples.add_c(%{a: 1}) == %{a: 1, c: 3}
+    assert Vex.Examples.fresh() == {:ok, %{}}
     assert_raise Vex.ContractError, fn -> Vex.Examples.cost(%{}, 1, 2) end
     assert_raise Vex.ContractError, fn -> Vex.Examples.sum_positive([1, 0]) end
     assert Vex.Examples.Point.move_x(%Vex.Examples.Point{x: 1, y: 2}, 3).x == 4

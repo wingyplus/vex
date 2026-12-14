@@ -283,4 +283,48 @@ defmodule Vex.Examples do
       _ -> d
     end
   end
+
+  ensures not Map.has_key?(result, k)
+  @spec forget(m :: %{integer() => integer()}, k :: integer()) :: %{integer() => integer()}
+  def forget(m, k), do: Map.delete(m, k)
+
+  # `m[k]` is the value or nil; `case` narrows it.
+  ensures result == Map.get(m, k, 0)
+  @spec count_of(m :: %{atom() => integer()}, k :: atom()) :: integer()
+  def count_of(m, k) do
+    case m[k] do
+      nil -> 0
+      n when is_integer(n) -> n
+    end
+  end
+
+  requires Map.has_key?(m, :a)
+  @spec get_a(m :: %{atom() => integer()}) :: integer()
+  def get_a(m), do: m.a
+
+  # Every key must exist in `%{m | k => v}`.
+  requires Map.has_key?(m, k)
+  ensures Map.fetch!(result, k) == v
+
+  @spec set_existing(m :: %{integer() => integer()}, k :: integer(), v :: integer()) ::
+          %{integer() => integer()}
+  def set_existing(m, k, v), do: %{m | k => v}
+
+  # A map with fixed keys where a dynamic one is expected.
+  ensures Map.get(result, :a, 0) == 2
+  @spec tally_one() :: %{atom() => integer()}
+  def tally_one(), do: tally(%{a: 1}, :a)
+
+  # Map.put/3 can add a key to a map with fixed keys.
+  ensures result.c == 3 and result.a == m.a
+  @spec add_c(m :: %{a: integer()}) :: %{a: integer(), c: integer()}
+  def add_c(m), do: Map.put(m, :c, 3)
+
+  # `%{}` inside a tuple, as a dynamic map.
+  ensures (case result do
+             {:ok, m} -> not Map.has_key?(m, 1)
+           end)
+
+  @spec fresh() :: {:ok, %{integer() => integer()}}
+  def fresh(), do: {:ok, %{}}
 end
