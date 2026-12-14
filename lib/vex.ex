@@ -85,8 +85,8 @@ defmodule Vex do
   ## Types
 
   The supported types are integers (unbounded, as on the BEAM), booleans,
-  atoms (`nil` included), tuples, proper lists (nested too), ranges, structs
-  whose fields have these types, and unions of them such as
+  atoms (`nil` included), tuples, proper lists (nested too), ranges, maps
+  (see below), structs whose fields have these types, and unions of them such as
   `{:ok, integer()} | :error` or `integer() | nil`. A parameter's type comes
   from its `@spec` (`integer()`, `non_neg_integer()`, `boolean()`, `atom()`,
   `:ok`, `{t1, t2}`, `t1 | t2`, `[t]`, `list(t)`, `Range.t()`, `Mod.t()`,
@@ -248,6 +248,35 @@ defmodule Vex do
   built elsewhere with a wrong field type is outside what the proof covers.
   Counterexamples print as structs, like `p = %Point{x: 0, y: 0}`.
 
+  ## Maps
+
+  A map with literal atom keys, like `%{lo: 1, hi: 2}` or
+  `%{lo: integer(), hi: integer()}` in a `@spec`, has a fixed set of keys and
+  works like a struct: `m.lo`, `%{m | lo: 0}`, patterns like `%{lo: lo}`,
+  `Map.put/3` and `Map.delete/2` (which change the set of keys), and
+  `map_size/1`.
+
+      ensures result.lo <= result.hi
+      @spec span(a :: integer(), b :: integer()) :: %{lo: integer(), hi: integer()}
+      def span(a, b), do: %{lo: min(a, b), hi: max(a, b)}
+
+  A map typed `%{k => v}` (or `%{optional(k) => v}`), or a literal with
+  non-atom keys, is dynamic: any keys of type `k`. It supports `Map.get/2,3`,
+  `m[k]` (which may return `nil`), `Map.fetch!/2` and `m.key` (each with a
+  goal that the key exists), `Map.has_key?/2`, `Map.put/3`, `Map.delete/2`,
+  `%{m | k => v}`, and patterns like `%{^k => v}`. A map with fixed keys is
+  accepted where a dynamic one is expected.
+
+      ensures Map.get(result, k, 0) == Map.get(counts, k, 0) + 1
+      @spec tally(counts :: %{atom() => integer()}, k :: atom()) :: %{atom() => integer()}
+      def tally(counts, k), do: Map.put(counts, k, Map.get(counts, k, 0) + 1)
+
+  Vex treats a dynamic map as a function from every key to "missing" or a
+  value. Such maps need not be finite, so `map_size/1` is not supported on
+  them, and a counterexample may show a value at every key, as
+  `%{1 => 5, (any other key) => 0}`. Other `Map` functions and `Enum` over
+  maps are not supported yet.
+
   ## Termination with `decreases`
 
   Each directly recursive call must make the measure smaller while keeping it
@@ -287,7 +316,7 @@ defmodule Vex do
   calls to modules that don't use Vex (such as most of `Enum`; the
   exceptions are `Enum.all?/2`, `Enum.any?/2`, `Enum.member?/2`,
   `Enum.count/1` and `Range.size/1`), floats,
-  maps, improper or mixed-type lists, anonymous
+  improper or mixed-type lists, strings, anonymous
   functions, mutual recursion (also across modules), `try`/`rescue`, processes, and calls to skipped
   functions. Skipped does not mean failed, but by default `mix vex.verify`
   exits with 3 when anything is skipped.

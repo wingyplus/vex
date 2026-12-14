@@ -251,4 +251,36 @@ defmodule Vex.Examples do
   # Inferred: `b` is a boolean (`not/1` needs one).
   ensures result != b
   def flip(b), do: not b
+
+  # Maps with fixed keys work like structs.
+  ensures result.lo <= result.hi
+  @spec span(a :: integer(), b :: integer()) :: %{lo: integer(), hi: integer()}
+  def span(a, b), do: %{lo: min(a, b), hi: max(a, b)}
+
+  requires s.lo <= s.hi
+  ensures result >= 0
+  @spec width(s :: %{lo: integer(), hi: integer()}) :: integer()
+  def width(%{lo: lo, hi: hi}), do: hi - lo
+
+  # Dynamic maps: one counter per key.
+  ensures Map.has_key?(result, k)
+  ensures Map.get(result, k, 0) == Map.get(counts, k, 0) + 1
+  @spec tally(counts :: %{atom() => integer()}, k :: atom()) :: %{atom() => integer()}
+  def tally(counts, k), do: Map.put(counts, k, Map.get(counts, k, 0) + 1)
+
+  requires Map.has_key?(prices, item) and qty >= 0
+  ensures result == Map.fetch!(prices, item) * qty
+
+  @spec cost(prices :: %{integer() => integer()}, item :: integer(), qty :: integer()) ::
+          integer()
+  def cost(prices, item, qty), do: Map.fetch!(prices, item) * qty
+
+  ensures if Map.has_key?(m, k), do: result == Map.fetch!(m, k), else: result == d
+  @spec lookup_or(m :: %{integer() => integer()}, k :: integer(), d :: integer()) :: integer()
+  def lookup_or(m, k, d) do
+    case m do
+      %{^k => v} -> v
+      _ -> d
+    end
+  end
 end

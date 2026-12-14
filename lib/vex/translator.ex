@@ -49,12 +49,22 @@ defmodule Vex.Translator do
 
   alias State, as: St
 
-  @type_tests [:is_integer, :is_number, :is_boolean, :is_list, :is_atom, :is_tuple, :is_struct]
+  @type_tests [
+    :is_integer,
+    :is_number,
+    :is_boolean,
+    :is_list,
+    :is_atom,
+    :is_tuple,
+    :is_map,
+    :is_struct
+  ]
   alias Vex.{Inferred, Sort, Structs}
 
   @prelude """
   (declare-datatypes ((Rng 0)) (((rng (rfirst Int) (rlast Int) (rstep Int)))))
   (declare-datatypes ((Lst 1)) ((par (T) ((lnil) (lcons (lhd T) (ltl (Lst T)))))))
+  (declare-datatypes ((Opt 1)) ((par (T) ((none) (some (val T))))))
   (define-fun ex_div ((a Int) (b Int)) Int
     (ite (= (>= a 0) (> b 0)) (div (abs a) (abs b)) (- (div (abs a) (abs b)))))
   (define-fun ex_rem ((a Int) (b Int)) Int (- a (* b (ex_div a b))))
@@ -435,6 +445,45 @@ defmodule Vex.Translator do
   defp pattern({:%{}, _, kv}, {t, {:struct, mod}}, env, bound, line) when is_list(kv),
     do: field_patterns(mod, kv, t, env, bound, line)
 
+  defp pattern({:%{}, _, kv}, {t, {:rec, fs} = r}, env, bound, line) when is_list(kv) do
+    Enum.reduce(kv, [{[], env, bound}], fn {k, p}, alts ->
+      case is_atom(k) && Keyword.fetch(fs, k) do
+        {:ok, fsort} ->
+          then_match(alts, &pattern(p, {"(#{Sort.rec_sel(r, k)} #{t})", fsort}, &1, &2, line))
+
+        _ ->
+          [{["false"], env, bound}]
+      end
+    end)
+  end
+
+  defp pattern({:%{}, _, kv}, {t, {:dmap, ks, vs}}, env, bound, line) when is_list(kv) do
+    Enum.reduce(kv, [{[], env, bound}], fn {k, p}, alts ->
+      key =
+        case k do
+          {:^, _, [{v, _, ctx}]} when is_atom(v) and is_atom(ctx) -> Map.get(env, v)
+          k when is_integer(k) or is_atom(k) -> elem(expr(k, %{}, %St{}), 0)
+          _ -> nil
+        end
+
+      case key && coerce(elem(key, 0), elem(key, 1), ks) do
+        nil ->
+          unsupported(
+            line,
+            "map pattern key `#{src(k)}` must be a literal or pinned #{Sort.show(ks)}"
+          )
+
+        kt ->
+          got = "(select #{t} #{kt})"
+
+          then_match(alts, fn env, bound ->
+            for {cs, env, bound} <- pattern(p, {"(val #{got})", vs}, env, bound, line),
+                do: {["(not (= #{got} #{Sort.none(vs)}))" | cs], env, bound}
+          end)
+      end
+    end)
+  end
+
   defp pattern({:%{}, _, kv}, _val, env, bound, _line) when is_list(kv),
     do: [{["false"], env, bound}]
 
@@ -573,8 +622,17 @@ defmodule Vex.Translator do
           nil -> unsupported(meta[:line], "%#{inspect(mod)}{} has no field `#{field}`")
         end
 
+      {:rec, _} ->
+        {rec_field!({t, s}, field, meta[:line]), st}
+
+      {:dmap, _, _} ->
+        map_fetch!({t, s}, {Sort.atom_const(field), :atom}, ast, st, meta[:line])
+
       _ ->
-        unsupported(meta[:line], "`#{src(ast)}` needs a range or a struct, got #{Sort.show(s)}")
+        unsupported(
+          meta[:line],
+          "`#{src(ast)}` needs a range, a struct or a map, got #{Sort.show(s)}"
+        )
     end
   end
 
@@ -586,18 +644,93 @@ defmodule Vex.Translator do
     end
   end
 
-  # `%{base | k: v}` on a struct.
+  # `%{base | k: v}` on a struct or a map: every key must already exist.
   defp expr({:%{}, meta, [{:|, _, [base, updates]}]} = ast, env, st) do
+    line = meta[:line]
     {{_, s}, _} = expr(base, env, st)
 
     case s do
-      {:struct, mod} -> build_struct(mod, base, updates, env, st, meta[:line])
-      _ -> unsupported(meta[:line], "maps are not supported (`#{src(ast)}`)")
+      {:struct, mod} ->
+        build_struct(mod, base, updates, env, st, line)
+
+      {:rec, fs} ->
+        {{t, _}, st} = expr(base, env, st)
+
+        Enum.reduce(updates, {{t, s}, st}, fn {k, v}, {m, st} ->
+          unless is_atom(k) and Keyword.has_key?(fs, k),
+            do:
+              unsupported(
+                line,
+                "`#{src(ast)}` updates key #{inspect(k)}, which #{Sort.show(s)} lacks"
+              )
+
+          {val, st} = expr(v, env, st)
+          {rec_put(m, k, val), st}
+        end)
+
+      {:dmap, _, _} ->
+        {m, st} = expr(base, env, st)
+
+        Enum.reduce(updates, {m, st}, fn {k, v}, {m, st} ->
+          {key, st} = expr(k, env, st)
+          {_, st} = map_fetch!(m, key, ast, st, line)
+          {val, st} = expr(v, env, st)
+          {map_store(m, key, val, line), st}
+        end)
+
+      _ ->
+        unsupported(line, "`#{src(ast)}` needs a struct or a map, got #{Sort.show(s)}")
     end
   end
 
-  defp expr({:%{}, meta, _} = ast, _env, _st),
-    do: unsupported(meta[:line], "maps are not supported (`#{src(ast)}`)")
+  # A map literal: fixed atom keys, or a dynamic map.
+  defp expr({:%{}, meta, kv} = ast, env, st) when is_list(kv) do
+    line = meta[:line]
+    {keys, vals} = Enum.unzip(kv)
+
+    if Enum.all?(keys, &is_atom/1) do
+      if length(Enum.uniq(keys)) != length(keys),
+        do: unsupported(line, "duplicate keys in `#{src(ast)}`")
+
+      {vals, st} = Enum.map_reduce(vals, st, &expr(&1, env, &2))
+      fields = keys |> Enum.zip(vals) |> Enum.sort()
+      {rec_term(fields), st}
+    else
+      {ks, st} = Enum.map_reduce(keys, st, &expr(&1, env, &2))
+      {vs, st} = Enum.map_reduce(vals, st, &expr(&1, env, &2))
+
+      join = fn vals ->
+        vals |> Enum.map(&Sort.ground(elem(&1, 1))) |> Enum.reduce(&Sort.join(&2, &1))
+      end
+
+      d = Sort.ground({:dmap, join.(ks), join.(vs)})
+
+      if Sort.contains_range?(d), do: unsupported(line, "maps of ranges are not supported")
+
+      term =
+        Enum.zip(ks, vs)
+        |> Enum.reduce({Sort.empty_dmap(d), d}, fn {k, v}, m -> {map_store(m, k, v, line), d} end)
+
+      {term, st}
+    end
+  end
+
+  defp expr({{:., _, [Access, :get]}, meta, [m, k]} = ast, env, st),
+    do: map_call(:get, [m, k], ast, env, st, meta[:line])
+
+  defp expr({{:., _, [Map, f]}, meta, args} = ast, env, st)
+       when {f, length(args)} in [get: 2, get: 3, fetch!: 2, has_key?: 2, put: 3, delete: 2],
+       do: map_call(f, args, ast, env, st, meta[:line])
+
+  defp expr({:map_size, meta, [m]} = ast, env, st) do
+    case expr(m, env, st) do
+      {{_, {:rec, fs}}, st} ->
+        {{int_lit(length(fs)), :int}, st}
+
+      {{_, s}, _} ->
+        unsupported(meta[:line], "`#{src(ast)}` needs a map with fixed keys, got #{Sort.show(s)}")
+    end
+  end
 
   defp expr({{:., _, [Range, :size]}, _, [r]}, env, st) do
     {{t, _}, st} = typed!(r, env, st, :range)
@@ -1151,7 +1284,10 @@ defmodule Vex.Translator do
       match?({:list, _}, sort) ->
         visit(elem(sort, 1), acc, path, line)
 
-      match?({kind, _} when kind in [:tuple, :union], sort) ->
+      match?({:dmap, _, _}, sort) ->
+        sort |> Sort.children() |> Enum.reduce(acc, &visit(&1, &2, path, line))
+
+      match?({kind, _} when kind in [:tuple, :union, :rec], sort) ->
         {order, seen} =
           sort
           |> Sort.children()
@@ -1425,6 +1561,18 @@ defmodule Vex.Translator do
     end
   end
 
+  # A map with fixed keys passed where a dynamic map is expected.
+  defp inject(t, {:rec, fs} = r, {:dmap, ks, vs} = d) do
+    Enum.reduce_while(fs, Sort.empty_dmap(d), fn {k, s}, acc ->
+      with kt when kt != nil <- coerce(Sort.atom_const(k), :atom, ks),
+           vt when vt != nil <- coerce("(#{Sort.rec_sel(r, k)} #{t})", s, vs) do
+        {:cont, "(store #{acc} #{kt} (some #{vt}))"}
+      else
+        _ -> {:halt, nil}
+      end
+    end)
+  end
+
   defp inject(t, from, {:union, _} = to) do
     case Sort.member_for(from, to) do
       nil -> nil
@@ -1466,6 +1614,8 @@ defmodule Vex.Translator do
 
   defp kind({:list, _}), do: :list
   defp kind({:tuple, ss}), do: {:tuple, length(ss)}
+  defp kind({:rec, _}), do: :map
+  defp kind({:dmap, _, _}), do: :map
   defp kind(s), do: s
 
   defp tuple(elems, env, st) do
@@ -1491,6 +1641,9 @@ defmodule Vex.Translator do
       {:is_atom, :atom} -> true
       {:is_list, {:list, _}} -> true
       {:is_tuple, {:tuple, _}} -> true
+      {:is_map, {k, _}} when k in [:rec, :struct] -> true
+      {:is_map, {:dmap, _, _}} -> true
+      {:is_map, :range} -> true
       {:is_struct, :range} -> extra in [[], [Range]]
       {:is_struct, {:struct, m}} -> extra in [[], [m]]
       _ -> false
@@ -1512,6 +1665,134 @@ defmodule Vex.Translator do
   end
 
   defp narrow(env, _cond), do: env
+
+  # -- maps --------------------------------------------------------------------
+
+  defp rec_term(fields) do
+    r = {:rec, Enum.map(fields, fn {k, {_, s}} -> {k, Sort.ground(s)} end)}
+
+    args =
+      Enum.map_join(Enum.zip(fields, elem(r, 1)), "", fn {{_, {t, s}}, {_, g}} ->
+        " " <> Sort.cast(t, s, g)
+      end)
+
+    if fields == [],
+      do: {Sort.rec_ctor(r), r},
+      else: {"(#{Sort.rec_ctor(r)}#{args})", r}
+  end
+
+  defp rec_field!({t, {:rec, fs} = r}, k, line) do
+    case Keyword.fetch(fs, k) do
+      {:ok, s} -> {"(#{Sort.rec_sel(r, k)} #{t})", s}
+      :error -> unsupported(line, "#{Sort.show(r)} has no key #{inspect(k)}")
+    end
+  end
+
+  # Map.put/3 on fixed keys: the key's type may change, or the key be new.
+  defp rec_put({t, {:rec, fs} = r}, k, val) do
+    fields = Enum.map(fs, fn {f, s} -> {f, {"(#{Sort.rec_sel(r, f)} #{t})", s}} end)
+    rec_term(fields |> Keyword.put(k, val) |> Enum.sort())
+  end
+
+  defp rec_delete({t, {:rec, fs} = r}, k) do
+    fields = for {f, s} <- fs, f != k, do: {f, {"(#{Sort.rec_sel(r, f)} #{t})", s}}
+    rec_term(fields)
+  end
+
+  defp map_key!({t, s}, {:dmap, ks, _} = d, line) do
+    coerce(t, s, ks) ||
+      unsupported(line, "a key of type #{Sort.show(s)} in a map #{Sort.show(d)}")
+  end
+
+  defp map_store({m, {:dmap, _, vs} = d}, key, {vt, vsort}, line) do
+    v =
+      coerce(vt, vsort, vs) ||
+        unsupported(line, "a value of type #{Sort.show(vsort)} in a map #{Sort.show(d)}")
+
+    "(store #{m} #{map_key!(key, d, line)} (some #{v}))"
+  end
+
+  defp map_has({m, {:dmap, _, vs} = d}, key, line),
+    do: "(not (= (select #{m} #{map_key!(key, d, line)}) #{Sort.none(vs)}))"
+
+  # The value at `key`, with a goal that it is there (no KeyError).
+  defp map_fetch!({m, {:dmap, _, vs} = d} = map, key, ast, st, line) do
+    st = goal(st, map_has(map, key, line), "key exists in `#{src(ast)}` (no KeyError)", line)
+    {{"(val (select #{m} #{map_key!(key, d, line)}))", vs}, st}
+  end
+
+  defp map_call(f, [m, k | rest] = args, ast, env, st, line) do
+    {{t, s}, st} = expr(m, env, st)
+    map = {t, s}
+
+    case s do
+      {:rec, _} ->
+        unless is_atom(k),
+          do: unsupported(line, "`#{src(ast)}` needs a literal atom key on #{Sort.show(s)}")
+
+        rec_call(f, map, k, rest, env, st, line)
+
+      {:dmap, _, vs} ->
+        {key, st} = expr(k, env, st)
+
+        case {f, rest} do
+          {:fetch!, []} ->
+            map_fetch!(map, key, ast, st, line)
+
+          {:has_key?, []} ->
+            {{map_has(map, key, line), :bool}, st}
+
+          {:put, [v]} ->
+            {val, st} = expr(v, env, st)
+            {{map_store(map, key, val, line), s}, st}
+
+          {:delete, []} ->
+            {{"(store #{t} #{map_key!(key, s, line)} #{Sort.none(vs)})", s}, st}
+
+          {:get, default} ->
+            {{dt, ds}, st} =
+              case default do
+                [] -> {{Sort.atom_const(nil), :atom}, st}
+                [d] -> expr(d, env, st)
+              end
+
+            r = Sort.ground(Sort.join(vs, ds))
+
+            value =
+              cast!("(val (select #{t} #{map_key!(key, s, line)}))", vs, r, line, "the value")
+
+            dflt = cast!(dt, ds, r, line, "the default of `#{src(ast)}`")
+            {{"(ite #{map_has(map, key, line)} #{value} #{dflt})", r}, st}
+        end
+
+      _ ->
+        unsupported(line, "`#{src(ast)}` needs a map, got #{Sort.show(s)} (#{length(args)} args)")
+    end
+  end
+
+  defp rec_call(f, {_, {:rec, fs}} = map, k, rest, env, st, line) do
+    case {f, rest} do
+      {:fetch!, []} ->
+        {rec_field!(map, k, line), st}
+
+      {:has_key?, []} ->
+        {{to_string(Keyword.has_key?(fs, k)), :bool}, st}
+
+      {:put, [v]} ->
+        {val, st} = expr(v, env, st)
+        {rec_put(map, k, val), st}
+
+      {:delete, []} ->
+        {rec_delete(map, k), st}
+
+      {:get, default} ->
+        cond do
+          Keyword.has_key?(fs, k) -> {rec_field!(map, k, line), st}
+          default == [] -> {{Sort.atom_const(nil), :atom}, st}
+          true -> expr(hd(default), env, st)
+        end
+    end
+  end
 
   defp simple_value?(v) when is_integer(v) or is_atom(v), do: true
   defp simple_value?(v) when is_list(v), do: Enum.all?(v, &simple_value?/1)

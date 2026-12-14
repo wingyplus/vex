@@ -124,6 +124,20 @@ defmodule VexTest.Bad do
   # -1 is not a non_neg_integer().
   def neg_succ(n) when is_integer(n), do: Vex.Examples.succ(-1) + n
 
+  # The key may be missing.
+  @spec price(prices :: %{integer() => integer()}, item :: integer()) :: integer()
+  def price(prices, item), do: Map.fetch!(prices, item)
+
+  # A stored value can be 0.
+  ensures result > 0
+  @spec stored(m :: %{integer() => integer()}) :: integer()
+  def stored(m), do: Map.get(m, 1, 1)
+
+  # `m.a` can be 0.
+  ensures result > 0
+  @spec field_a(m :: %{a: integer(), b: boolean()}) :: integer()
+  def field_a(m), do: m.a
+
   # `:of` is not in the @spec.
   @spec switch(integer()) :: :on | :off
   def switch(n), do: if(n > 0, do: :on, else: :of)
@@ -279,7 +293,8 @@ defmodule VexTest.Skips do
   @spec untyped_a(s :: VexTest.Untyped.t()) :: integer()
   def untyped_a(s), do: s.a
 
-  def a_map(n) when is_integer(n), do: %{a: n}
+  @spec size_of(m :: %{integer() => integer()}) :: integer()
+  def size_of(m), do: map_size(m)
 
   @spec divides_all(xs :: [integer()]) :: boolean()
   def divides_all(xs), do: Enum.all?(xs, fn x -> div(10, x) > 0 end)
@@ -478,6 +493,20 @@ defmodule VexTest do
       assert Vex.Inferred.types(VexTest.Bad) == %{}, "modules compiled in memory have none"
     end
 
+    test "maps", %{bad: bad} do
+      r = result(bad, :price, 2)
+      assert failed_goal(r).desc == "key exists in `Map.fetch!(prices, item)` (no KeyError)"
+      assert [{"item", _}, {"prices", "%{}"}] = Enum.sort(failed_goal(r).counterexample)
+
+      # The solver may pick a map with a value at every key.
+      [{"m", m}] = failed_goal(result(bad, :stored, 1)).counterexample
+      assert m =~ ~r/(1|\(any other key\)) => (0|-\d+)/
+
+      [{"m", m}] = failed_goal(result(bad, :field_a, 1)).counterexample
+      assert {%{a: a, b: b}, []} = Code.eval_string(m)
+      assert a <= 0 and is_boolean(b)
+    end
+
     test "calls to other modules", %{bad: bad} do
       r = result(bad, :div_by_zero, 1)
       assert failed_goal(r).desc == "precondition of Vex.Examples.safe_div/2: b != 0"
@@ -512,7 +541,7 @@ defmodule VexTest do
       assert result(results, :untyped_a, 1).reason =~
                "cannot read the field types of %VexTest.Untyped{}"
 
-      assert result(results, :a_map, 1).reason =~ "maps are not supported"
+      assert result(results, :size_of, 1).reason =~ "needs a map with fixed keys"
 
       assert result(results, :divides_all, 1).reason =~
                "partial operation in an anonymous function"
@@ -549,6 +578,9 @@ defmodule VexRuntimeTest do
     assert Vex.Examples.magnitude(-4) == 4
     assert Vex.Examples.index_of([5, 6, 7], 7) == 2 and Vex.Examples.index_of([5], 7) == nil
     assert Vex.Examples.swap({1, 2}) == {2, 1}
+    assert Vex.Examples.tally(%{a: 1}, :a) == %{a: 2} and Vex.Examples.tally(%{}, :b) == %{b: 1}
+    assert Vex.Examples.width(Vex.Examples.span(5, 2)) == 3
+    assert_raise Vex.ContractError, fn -> Vex.Examples.cost(%{}, 1, 2) end
     assert_raise Vex.ContractError, fn -> Vex.Examples.sum_positive([1, 0]) end
     assert Vex.Examples.Point.move_x(%Vex.Examples.Point{x: 1, y: 2}, 3).x == 4
     assert_raise Vex.ContractError, fn -> Vex.Examples.count_range(1..5//2) end

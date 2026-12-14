@@ -11,6 +11,11 @@ defmodule Vex.Sort do
   # * A union is a datatype with one constructor per member, e.g.
   #   `{:ok, integer()} | :error` is `{:union, [:atom, {:tuple, [:atom, :int]}]}`.
   #   Members are never unions themselves, and are kept sorted.
+  # * A map with fixed atom keys, `{:rec, [{key, sort}]}` (keys sorted), is a
+  #   datatype like a tuple. `%{}` is `{:rec, []}`, which also converts to
+  #   any dynamic map (see `cast/3`).
+  # * A dynamic map `%{k => v}`, `{:dmap, k, v}`, is an SMT array from keys to
+  #   `(Opt v)`: `none` for a missing key. Equal maps are equal arrays.
   # * A struct is a datatype with one constructor, `|%Mod|`, and a selector
   #   `|Mod.field|` per field in sorted order (see `Vex.Structs`).
   # * A range is the SMT record `(rng first last step)`. Ranges are scalars
@@ -37,6 +42,13 @@ defmodule Vex.Sort do
   def smt({:struct, m} = s), do: note(s, "|#{inspect(m)}|")
   def smt({:tuple, ss} = s), do: note(s, "|{#{Enum.map_join(ss, " ", &mangle/1)}}|")
   def smt({:union, ss} = s), do: note(s, "|<#{Enum.map_join(ss, " or ", &mangle/1)}>|")
+
+  def smt({:rec, fs} = s),
+    do: note(s, "|%{#{Enum.map_join(fs, ", ", fn {k, v} -> "#{key(k)}: #{mangle(v)}" end)}}|")
+
+  def smt({:dmap, k, v}), do: "(Array #{smt(k)} (Opt #{smt(v)}))"
+
+  defp key(k), do: k |> Atom.to_string() |> String.replace("|", "")
 
   # Quoted symbols cannot nest, so inner names lose their quotes.
   defp mangle(s), do: String.replace(smt(s), "|", "")
@@ -69,6 +81,12 @@ defmodule Vex.Sort do
   def union_ctor(u, m), do: "|in #{mangle(u)} #{mangle(m)}|"
   def union_sel(u, m), do: "|of #{mangle(u)} #{mangle(m)}|"
   def is(ctor, t), do: "((_ is #{ctor}) #{t})"
+  def rec_ctor(r), do: "|mk #{mangle(r)}|"
+  def rec_sel(r, k), do: "|.#{key(k)} #{mangle(r)}|"
+
+  @doc "The empty dynamic map of a sort."
+  def empty_dmap({:dmap, _, v} = d), do: "((as const #{smt(d)}) #{none(v)})"
+  def none(v), do: "(as none (Opt #{smt(v)}))"
 
   @other_atom "|atom other|"
 
@@ -93,6 +111,11 @@ defmodule Vex.Sort do
     "(declare-datatypes ((#{smt(t)} 0)) (((#{tuple_ctor(t)}#{sels}))))\n"
   end
 
+  def declaration({:rec, fs} = r) do
+    sels = Enum.map_join(fs, "", fn {k, s} -> " (#{rec_sel(r, k)} #{smt(s)})" end)
+    "(declare-datatypes ((#{smt(r)} 0)) (((#{rec_ctor(r)}#{sels}))))\n"
+  end
+
   def declaration({:union, ms} = u) do
     ctors =
       Enum.map_join(ms, " ", fn m -> "(#{union_ctor(u, m)} (#{union_sel(u, m)} #{smt(m)}))" end)
@@ -104,6 +127,8 @@ defmodule Vex.Sort do
   def children({:list, s}), do: [s]
   def children({:tuple, ss}), do: ss
   def children({:union, ms}), do: ms
+  def children({:rec, fs}), do: Enum.map(fs, &elem(&1, 1))
+  def children({:dmap, k, v}), do: [k, v]
   def children(_), do: []
 
   # -- relations ---------------------------------------------------------------
@@ -153,6 +178,23 @@ defmodule Vex.Sort do
     end
   end
 
+  def unify({:rec, a}, {:rec, b}) do
+    if Keyword.keys(a) == Keyword.keys(b) do
+      with {:ok, {:tuple, ss}} <- unify({:tuple, Keyword.values(a)}, {:tuple, Keyword.values(b)}),
+           do: {:ok, {:rec, Enum.zip(Keyword.keys(a), ss)}}
+    else
+      :error
+    end
+  end
+
+  # `%{}` is also an empty dynamic map.
+  def unify({:rec, []}, {:dmap, _, _} = d), do: {:ok, d}
+  def unify({:dmap, _, _} = d, {:rec, []}), do: {:ok, d}
+
+  def unify({:dmap, k1, v1}, {:dmap, k2, v2}) do
+    with {:ok, k} <- unify(k1, k2), {:ok, v} <- unify(v1, v2), do: {:ok, {:dmap, k, v}}
+  end
+
   def unify({:union, a}, {:union, b}) when length(a) == length(b) do
     u = union(a ++ b)
     if length(members(u)) == length(a), do: {:ok, u}, else: :error
@@ -177,6 +219,8 @@ defmodule Vex.Sort do
   # -- placeholders --------------------------------------------------------------
 
   @doc "Rewrites a term of sort `from` so that it has the more specific sort `to`."
+  def cast(_term, {:rec, []}, {:dmap, _, _} = to), do: empty_dmap(to)
+
   def cast(term, from, to) do
     case binding(from, to) do
       nil -> term
@@ -193,6 +237,8 @@ defmodule Vex.Sort do
   def ground({:list, s}), do: {:list, ground(s)}
   def ground({:tuple, ss}), do: {:tuple, Enum.map(ss, &ground/1)}
   def ground({:union, ms}), do: union(Enum.map(ms, &ground/1))
+  def ground({:rec, fs}), do: {:rec, Enum.map(fs, fn {k, s} -> {k, ground(s)} end)}
+  def ground({:dmap, k, v}), do: {:dmap, ground(k), ground(v)}
   def ground(s), do: s
 
   def ground_term(term), do: String.replace(term, @any, "Int")
@@ -212,6 +258,8 @@ defmodule Vex.Sort do
   def show({:list, s}), do: "[#{show(s)}]"
   def show({:tuple, ss}), do: "{#{Enum.map_join(ss, ", ", &show/1)}}"
   def show({:union, ms}), do: Enum.map_join(ms, " | ", &show/1)
+  def show({:rec, fs}), do: "%{#{Enum.map_join(fs, ", ", fn {k, s} -> "#{k}: #{show(s)}" end)}}"
+  def show({:dmap, k, v}), do: "%{#{show(k)} => #{show(v)}}"
 
   # -- typespecs -----------------------------------------------------------------
 
@@ -245,6 +293,41 @@ defmodule Vex.Sort do
 
   def from_type({:%, _, [Range, _]}), do: :range
   def from_type({:%, _, [m, {:%{}, _, _}]}) when is_atom(m), do: {:struct, m}
+
+  # `%{a: t}` and `%{required(:a) => t}` have fixed keys; `%{k => v}` and
+  # `%{optional(k) => v}` with a key type are dynamic maps.
+  def from_type({:%{}, _, kv}) when is_list(kv) do
+    fields =
+      Enum.map(kv, fn
+        {k, t} when is_atom(k) -> {k, t}
+        {{:required, _, [k]}, t} when is_atom(k) -> {k, t}
+        _ -> nil
+      end)
+
+    cond do
+      nil not in fields ->
+        sorts = Enum.map(fields, fn {k, t} -> {k, from_type(t)} end)
+
+        if Enum.any?(sorts, fn {_, s} -> s == nil or contains_range?(s) end),
+          do: nil,
+          else: {:rec, sorts |> Enum.map(fn {k, s} -> {k, ground(s)} end) |> Enum.sort()}
+
+      match?([{_, _}], kv) ->
+        [{k, v}] = kv
+        k = with {:optional, _, [k]} <- k, do: k
+
+        with ks when ks != nil <- from_type(k),
+             vs when vs != nil <- from_type(v),
+             false <- contains_range?(ks) or contains_range?(vs) do
+          {:dmap, ground(ks), ground(vs)}
+        else
+          _ -> nil
+        end
+
+      true ->
+        nil
+    end
+  end
 
   def from_type([]), do: {:list, :any}
   def from_type({:empty_list, _, args}) when args in [[], nil], do: {:list, :any}

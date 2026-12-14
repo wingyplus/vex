@@ -104,6 +104,9 @@ defmodule Vex.Solver do
       {:sort, {:tuple, _} = t} ->
         [{unquote.(Sort.tuple_ctor(t)), :tuple}]
 
+      {:sort, {:rec, fs} = r} ->
+        [{unquote.(Sort.rec_ctor(r)), {:rec, Keyword.keys(fs)}}]
+
       {:sort, {:union, ms} = u} ->
         Enum.map(ms, &{unquote.(Sort.union_ctor(u, &1)), :inject})
     end)
@@ -121,14 +124,19 @@ defmodule Vex.Solver do
         {pairs, _} = parse(tokens)
 
         for [<<"|p_", name::binary>>, value] <- pairs,
-            do:
-              {String.trim_trailing(name, "|"),
-               inspect(value(value, ctors), charlists: :as_lists)}
+            do: {String.trim_trailing(name, "|"), show(value(value, ctors))}
 
       _ ->
         []
     end
   end
+
+  defp show({:every, d, map}) do
+    entries = Enum.map(map, fn {k, v} -> "#{show(k)} => #{show(v)}, " end)
+    "%{#{entries}(any other key) => #{show(d)}}"
+  end
+
+  defp show(v), do: inspect(v, charlists: :as_lists)
 
   defp parse(["(" | rest]), do: parse_list(rest, [])
   defp parse([atom | rest]), do: {atom, rest}
@@ -150,10 +158,31 @@ defmodule Vex.Solver do
   defp value(["lcons", h, t], c), do: [value(h, c) | value(t, c)]
   defp value(["rng", f, l, st], c), do: Range.new(value(f, c), value(l, c), value(st, c))
 
+  # Dynamic maps: `(store ((as const (Array K (Opt V))) none) k (some v))`.
+  # The solver may pick a map that has a value at every key (nothing in the
+  # encoding needs maps to be finite); that one is `{:every, default, map}`.
+  defp value([["as", "const", _sort], d], c) do
+    case opt(d, c) do
+      :none -> %{}
+      {:some, x} -> {:every, x, %{}}
+      _ -> [["as", "const"], d]
+    end
+  end
+
+  defp value(["store", m, k, v], c) do
+    case {value(m, c), opt(v, c)} do
+      {map, :none} when is_map(map) -> Map.delete(map, value(k, c))
+      {map, {:some, x}} when is_map(map) -> Map.put(map, value(k, c), x)
+      {{:every, d, map}, {:some, x}} -> {:every, d, Map.put(map, value(k, c), x)}
+      _ -> ["store", m, k, v]
+    end
+  end
+
   defp value([ctor | args] = other, c) when is_binary(ctor) do
     case c[String.trim(ctor, "|")] do
       {:struct, mod, fields} -> struct(mod, Enum.zip(fields, Enum.map(args, &value(&1, c))))
       :tuple -> args |> Enum.map(&value(&1, c)) |> List.to_tuple()
+      {:rec, keys} -> Map.new(Enum.zip(keys, Enum.map(args, &value(&1, c))))
       :inject -> value(hd(args), c)
       :other_atom -> :"other_atom_#{value(hd(args), c)}"
       nil -> other
@@ -164,6 +193,7 @@ defmodule Vex.Solver do
     case {c[String.trim(atom, "|")], Integer.parse(atom)} do
       {{:struct, mod, []}, _} -> struct(mod)
       {{:atom, a}, _} -> a
+      {{:rec, []}, _} -> %{}
       {:tuple, _} -> {}
       {_, {n, ""}} -> n
       _ -> atom
@@ -171,4 +201,9 @@ defmodule Vex.Solver do
   end
 
   defp value(other, _c), do: other
+
+  defp opt("none", _c), do: :none
+  defp opt(["as", "none", _], _c), do: :none
+  defp opt(["some", x], c), do: {:some, value(x, c)}
+  defp opt(other, _c), do: other
 end
